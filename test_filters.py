@@ -407,5 +407,172 @@ class HimalayasStrict(unittest.TestCase):
         self.assertEqual(sj.evaluate(board)[0], "match")
 
 
+class ScoreParts(unittest.TestCase):
+    JOB = dict(company="Acme", title="Technical Account Manager", location="Remote - US; Denver, CO", remote=True,
+               pay_max=150000, url="", source="Greenhouse (acme)", posted=None, flags=["mentions quota — check"],
+               description="Support enterprise customers with SSO and escalations. Travel up to 30%.")
+
+    def test_parts_add_up(self):
+        pts, why, parts = sj.score(self.JOB, sj.CFG)
+        self.assertEqual(pts, sum(v["pts"] for v in parts.values()))
+        self.assertEqual({"role", "specialty", "colorado", "pay", "travel", "caveats", "direct"} - set(parts), set())
+        self.assertIn("Colorado/Denver connection", why)
+
+    def test_multipliers(self):
+        base = sj.score(self.JOB, sj.CFG)[0]
+        cfg = {**sj.CFG, "top_picks": {**sj.CFG.get("top_picks", {}), "weights": {"role": 0, "travel": 2}}}
+        pts, _, parts = sj.score(self.JOB, cfg)
+        self.assertEqual(pts, base - parts["role"]["pts"] + parts["travel"]["pts"])
+        self.assertEqual(sj.weighted_total({"a": {"pts": 3}, "b": {"pts": -1}}, {"a": 0.5}), 0.5)
+
+    def test_multipliers_change_order(self):
+        a = dict(self.JOB, company="A", flags=[], location="Remote - US", description="Remote.",
+                 posted=sj.date.today().isoformat())                                     # TAM: role +3, fresh +2                 # TAM: role +3
+        b = dict(self.JOB, company="B", title="Sales Engineer", flags=[], location="Denver, CO",
+                 description="Remote.")                                                   # SE: role +1, Colorado +2
+        for j in (a, b):
+            j["score"], j["why"], j["parts"] = sj.score(j, sj.CFG)
+        self.assertGreater(a["score"], b["score"])
+        cfg = {"top_picks": {"weights": {"role": 0, "colorado": 3}}}
+        for j in (a, b):
+            j["score"] = sj.weighted_total(j["parts"], cfg["top_picks"]["weights"])
+        self.assertEqual([j["company"] for j in sj.top_picks([a, b], {"top_picks": {"count": 2}})], ["B", "A"])
+
+
+class Contacts(unittest.TestCase):
+    def test_finds_recruiter_and_skips_accommodation_email(self):
+        d = ("Questions about the role? Reach out to Jordan Smith, our technical recruiter, at jordan.smith@acme.com. "
+             "If you need an accommodation during the application process, email accommodations@acme.com. "
+             "Privacy questions: privacy@acme.com")
+        vals = [c["value"] for c in sj.contacts_from_text(d)]
+        self.assertIn("jordan.smith@acme.com", vals)
+        self.assertIn("Jordan Smith", vals)
+        self.assertNotIn("accommodations@acme.com", vals)
+        self.assertNotIn("privacy@acme.com", vals)
+
+    def test_accommodation_context_skips_personal_email(self):
+        d = "For reasonable accommodations please contact Pat at pat.lee@acme.com."
+        self.assertEqual(sj.contacts_from_text(d), [])
+
+    def test_placeholders_skipped(self):
+        d = "Legitimate emails always use our domain (e.g., name@checkr.com or name@ext.checkr.com). Write to jane.doe@example.com."
+        self.assertEqual(sj.contacts_from_text(d), [])
+
+    def test_nothing(self):
+        self.assertEqual(sj.contacts_from_text("We are hiring. Apply below."), [])
+
+
+class Tracker(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.path = self.dir / "tracker.json"
+        sj.LOG = self.dir / "scan.log"
+
+    def test_missing_and_corrupt(self):
+        self.assertEqual(sj.load_tracker(self.path), {"roles": {}, "settings": {}})
+        self.path.write_text("{not json")
+        self.assertEqual(sj.load_tracker(self.path), {"roles": {}, "settings": {}})
+        self.assertTrue(any(p.name.startswith("tracker.json.bad-") for p in self.dir.iterdir()))  # set aside, not lost
+
+    def test_save_roundtrip(self):
+        d = {"roles": {"a|b": {"status": "applied"}}, "settings": {}}
+        sj.save_tracker(d, self.path)
+        self.assertEqual(sj.load_tracker(self.path), d)
+
+    def test_applied_starts_followup_and_moving_on_clears_it(self):
+        tr = {"roles": {}, "settings": {"followup_days": 7}}
+        r = sj.apply_role_change(tr, "acme|tam", {"status": "applied"}, today="2026-11-30")
+        self.assertEqual((r["applied_date"], r["followup_due"]), ("2026-11-30", "2026-12-07"))
+        self.assertEqual(sj.due_followups(tr, "2026-12-06"), [])
+        self.assertEqual(len(sj.due_followups(tr, "2026-12-07")), 1)
+        r = sj.apply_role_change(tr, "acme|tam", {"status": "interviewing"}, today="2026-12-02")
+        self.assertNotIn("followup_due", r)
+        self.assertEqual([h[0] for h in r["history"]], ["applied", "interviewing"])
+
+    def test_followup_done_and_snooze(self):
+        tr = {"roles": {}, "settings": {}}
+        sj.apply_role_change(tr, "k", {"status": "applied"}, today="2026-11-30")
+        sj.apply_role_change(tr, "k", {"followup_due": "2026-12-20"})
+        self.assertEqual(tr["roles"]["k"]["followup_due"], "2026-12-20")
+        sj.apply_role_change(tr, "k", {"followup_due": None}, today="2026-12-01")
+        self.assertNotIn("followup_due", tr["roles"]["k"])
+        self.assertEqual(tr["roles"]["k"]["followed_up"], "2026-12-01")
+
+    def test_empty_record_removed_and_validation(self):
+        tr = {"roles": {}, "settings": {}}
+        sj.apply_role_change(tr, "k", {"hidden": True})
+        sj.apply_role_change(tr, "k", {"hidden": False})
+        self.assertEqual(tr["roles"], {})
+        for bad in [{"status": "hired!"}, {"note": 5}, {"hidden": "yes"}, {"followup_due": "soon"}, {"evil": 1}]:
+            with self.assertRaises(ValueError):
+                sj.apply_role_change(tr, "k", bad)
+        with self.assertRaises(ValueError):
+            sj.apply_settings_change(tr, {"weights": {"role": 9}})
+        with self.assertRaises(ValueError):
+            sj.apply_settings_change(tr, {"weights": {"nonsense": 1}})
+        sj.apply_settings_change(tr, {"weights": {"role": 2}, "dark": True, "top_count": 10})
+        self.assertEqual(tr["settings"], {"weights": {"role": 2.0}, "dark": True, "top_count": 10})
+
+    def test_settings_feed_scan_config(self):
+        cfg = {"top_picks": {"count": 8}}
+        sj.tracker_settings_into_cfg(cfg, {"settings": {"weights": {"travel": 2}, "top_count": 12}})
+        self.assertEqual(cfg["top_picks"], {"count": 12, "weights": {"travel": 2}})
+
+
+class ReportServer(unittest.TestCase):
+    """Run the real handler on a temporary port with temp files."""
+    @classmethod
+    def setUpClass(cls):
+        import tempfile, threading
+        cls.dir = Path(tempfile.mkdtemp())
+        (cls.dir / "report.html").write_text("<html>report</html>")
+        sj.ReportHandler.tracker_path = cls.dir / "tracker.json"
+        sj.ReportHandler.report_path = cls.dir / "report.html"
+        cls.httpd = sj.ThreadingHTTPServer(("127.0.0.1", 0), sj.ReportHandler)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def req(self, method, path, body=None, headers=None):
+        import http.client, json
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        data = json.dumps(body).encode() if body is not None else None
+        h = {"Content-Type": "application/json", **(headers or {})}
+        c.request(method, path, body=data, headers=h)
+        r = c.getresponse()
+        out = r.status, r.read()
+        c.close()
+        return out
+
+    def test_get_report_and_state(self):
+        code, body = self.req("GET", "/")
+        self.assertEqual((code, body), (200, b"<html>report</html>"))
+        self.assertEqual(self.req("GET", "/api/state")[0], 200)
+        self.assertEqual(self.req("GET", "/secrets.json")[0], 404)
+
+    def test_post_saves(self):
+        import json
+        ok = {"X-Job-Scan": "1"}
+        code, _ = self.req("POST", "/api/role", {"key": "acme|tam", "changes": {"status": "applied", "note": "hi"}}, ok)
+        self.assertEqual(code, 200)
+        saved = json.loads((self.dir / "tracker.json").read_text())
+        self.assertEqual(saved["roles"]["acme|tam"]["note"], "hi")
+        self.assertEqual(self.req("POST", "/api/settings", {"changes": {"dark": True}}, ok)[0], 200)
+        self.assertEqual(self.req("POST", "/api/role", {"key": "x", "changes": {"status": "bogus"}}, ok)[0], 400)
+
+    def test_rejects_foreign_writes(self):
+        body = {"key": "acme|x", "changes": {"hidden": True}}
+        self.assertEqual(self.req("POST", "/api/role", body)[0], 403)                                   # no header
+        self.assertEqual(self.req("POST", "/api/role", body, {"X-Job-Scan": "1", "Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.req("POST", "/api/role", body, {"X-Job-Scan": "1", "Host": "evil.example"})[0], 403)
+        self.assertEqual(self.req("GET", "/api/state", None, {"Host": "evil.example:80"})[0], 403)    # DNS rebinding
+        self.assertEqual(self.req("OPTIONS", "/api/role")[0], 501)                                      # no CORS preflight
+
+
 if __name__ == "__main__":
     sys.exit(not unittest.main(exit=False, verbosity=1).result.wasSuccessful())

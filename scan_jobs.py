@@ -15,6 +15,9 @@ import json
 import os
 import re
 import shutil
+import threading
+from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import subprocess
 import sys
 import time
@@ -33,6 +36,9 @@ COMPANIES = HERE / "companies.json"      # not in git: seed + validated/discover
 SEEN = HERE / "seen.json"
 LOG = HERE / "scan.log"
 REPORT = HERE / "report.html"
+TEMPLATE = HERE / "report_template.html"  # in git: the interactive page; scan data is filled in
+TRACKER = HERE / "tracker.json"           # not in git: your statuses, notes, hidden roles and page settings
+SERVE_PORT = 8765
 UA = {"User-Agent": "personal-job-scan/1.0"}
 
 # ---------------------------------------------------------------- filters (pure functions)
@@ -484,7 +490,7 @@ def screening_points(desc, cfg=None):
         if lvl in ("maybe", "mentioned"):
             p = sc.get(f"{lvl}_penalty", -4 if lvl == "maybe" else -2)
             pts += p
-            reasons.append(f"{'may need' if lvl == 'maybe' else 'mentions'} {kind} ({p:+d})")
+            reasons.append(f"{'may need' if lvl == 'maybe' else 'mentions'} {kind}")
     return pts, "; ".join(reasons)
 
 
@@ -520,7 +526,7 @@ def travel_points(desc, pay, cfg=None):
         if (pay or 0) >= floor:
             offset = pts
     net = min(0, penalty + offset)
-    reason = f"travel ~{pct}% ({net:+d}" + (", softened by pay)" if offset and net > penalty else ")")
+    reason = f"travel ~{pct}%" + (", softened by pay" if offset and net > penalty else "")
     return net, reason
 
 
@@ -567,61 +573,78 @@ SPECIALTIES = {
 }
 
 
+# Score categories, in display order: (key, label shown on the page's Ranking panel).
+SCORE_CATEGORIES = [
+    ("role", "Role type"), ("specialty", "Your specialties"), ("keywords", "Experience keywords"),
+    ("colorado", "Colorado connection"), ("pay", "Pay $130k+"), ("senior", "Very high pay (seniority)"),
+    ("fresh", "Listing age"), ("travel", "Travel"), ("on_call", "On-call / off-hours"),
+    ("screening", "Drug test / clearance"), ("caveats", "Other caveats (quota, location…)"),
+    ("direct", "Company's own job board"),
+]
+
+
+def weighted_total(parts, weights=None):
+    """Sum of part points times each category's multiplier (default 1). Rounded to 0.1."""
+    w = weights or {}
+    total = sum(v["pts"] * float(w.get(k, 1)) for k, v in parts.items())
+    total = round(total, 1)
+    return int(total) if total == int(total) else total
+
+
 def score(job, cfg=None):
-    """Return (points, reasons) for ranking the Top picks section."""
+    """Return (points, reasons, parts) for ranking. parts = {category: {"pts": n, "why": text}}; points is the
+    weighted sum using the multipliers in cfg["top_picks"]["weights"] (all 1 by default)."""
     cfg = cfg or CFG
     t, d = job["title"], job.get("description") or ""
-    pts, why = 0, []
+    parts = {}
+
+    def add(cat, pts, why=""):
+        if pts or why:
+            cur = parts.setdefault(cat, {"pts": 0, "why": ""})
+            cur["pts"] += pts
+            cur["why"] = "; ".join(x for x in (cur["why"], why) if x)
+
     for rx, p, label in ROLE_TIERS:
         if rx.search(t):
-            pts += p
-            why.append(label)
+            add("role", p, label)
             break
     spec = [name for name, rx in SPECIALTIES.items() if re.search(rx, t + " " + d, re.I)]
     if spec:
-        pts += min(6, 2 * len(spec))
-        why.append("matches your " + ", ".join(spec))
+        add("specialty", min(6, 2 * len(spec)), "matches your " + ", ".join(spec))
     kws = (cfg.get("himalayas_filter") or {}).get("experience_keywords") or {}
     hits = sum(1 for p in kws.values() if re.search(p, d, re.I))
     if hits > 3:
-        pts += min(4, hits - 3)
+        add("keywords", min(4, hits - 3))
     if COLORADO_RE.search(job.get("location") or "") or re.search(r"\b(headquartered|based|office)\b[^.]{0,40}\b(denver|colorado)\b", d, re.I):
-        pts += 2
-        why.append("Colorado/Denver connection")
+        add("colorado", 2, "Colorado/Denver connection")
     pay = job.get("pay_max") or 0
     if pay >= 130000:
-        pts += 1
+        add("pay", 1)
     if pay > cfg.get("top_picks", {}).get("likely_too_senior_pay", 280000):
-        pts -= 2
-        why.append("pay suggests a more senior level")
+        add("senior", -2, "pay suggests a more senior level")
     age = age_days(job)
     if age is not None:
         if age <= 14:
-            pts += 2
-            why.append(f"fresh ({age}d)")
+            add("fresh", 2, f"fresh ({age}d)")
         elif age <= 30:
-            pts += 1
+            add("fresh", 1)
         elif age > 60:
-            pts -= 2
-            why.append(f"old listing ({age}d)")
+            add("fresh", -2, f"old listing ({age}d)")
     tp, treason = travel_points(d, job.get("pay_max"), cfg)
-    pts += tp
-    why.append(treason)
+    add("travel", tp, treason)
     op, oreason = on_call_points(d, cfg)
-    if op:
-        pts += op
-        why.append(f"{oreason} ({op:+d})")
+    add("on_call", op, oreason)
     sp, sreason = screening_points(d, cfg)
-    if sp:
-        pts += sp
-        why.append(sreason)
+    add("screening", sp, sreason)
     for f in job.get("flags", []):
         if f.startswith("travel up to") or "on-call" in f or f in SCREEN_NOTES.values():
             continue  # travel, on-call and drug-test/clearance mentions are scored above
-        pts -= 2 if "individual targets" in f else 1
+        add("caveats", -2 if "individual targets" in f else -1)
     if job["source"].split(" ")[0] in ("Greenhouse", "Ashby", "Lever"):
-        pts += 1  # direct from the company's own job board
-    return pts, why
+        add("direct", 1)
+    weights = (cfg.get("top_picks") or {}).get("weights") or {}
+    why = [v["why"] for k, _ in SCORE_CATEGORIES if (v := parts.get(k)) and v["why"]]
+    return weighted_total(parts, weights), why, parts
 
 
 def top_picks(matches, cfg=None):
@@ -968,59 +991,342 @@ def listed(j):
     return label if j.get("posted") else f"{label} (first seen)"
 
 
-def render_report(new, current, nopay, stats, picks=(), samsara=(), samsara_new=()):
-    def rows(items, why=False):
-        if not items:
-            return "<p class='none'>None.</p>"
-        extra = "<th>Why it stands out</th>" if why else ""
-        r = [f"<table><tr><th>Role</th><th>Company</th><th>Location</th><th>Pay (top)</th><th>Listed</th>{extra}<th>Notes</th><th>Source</th></tr>"]
-        for j in items:
-            pay = f"${j['pay_max']:,.0f}" if j.get("pay_max") else "—"
-            reason = f"<td>{html.escape('; '.join(j.get('why', [])))} <span class='meta'>(score {j.get('score', 0)})</span></td>" if why else ""
-            r.append(f"<tr><td><a href='{html.escape(j['url'])}'>{html.escape(j['title'])}</a></td>"
-                     f"<td>{html.escape(j['company'])}</td><td>{html.escape(j['location'] if 'restrictions' not in j else 'Remote (US)')}</td>"
-                     f"<td>{pay}</td><td>{listed(j)}</td>{reason}<td>{html.escape('; '.join(j['flags']))}</td><td>{html.escape(j['source'])}</td></tr>")
-        r.append("</table>")
-        return "\n".join(r)
-    how = ("Ranked by: customer-facing technical role (TAM, customer success/implementation engineer) over pure pre-sales; "
-           "overlap with your specialties (Apple devices, identity, education, IoT/hardware, support and escalations); "
-           "how many of your experience keywords the posting mentions; Colorado/Denver connection; pay of $130k+ "
-           "(very high pay counts against, as it suggests a more senior level); fresh listings (14 days or less) up, "
-           "listings over 60 days old down; travel: no travel listed scores best, more travel scores lower "
-           "(higher pay softens the travel penalty); minus points for on-call or off-hours work (more if required), "
-           "for any mention of a drug test or government clearance (more if it's preferred or possible), "
-           "and for quota, commission or location caveats; "
-           "a point for listings from the company's own job board. At most 2 per company.")
-    sam_fit = [j for j in samsara if j.get("fits")]
-    sam_rest = [j for j in samsara if not j.get("fits")]
-    errs = "".join(f"<li>{html.escape(e)}</li>" for e in stats["errors"][:30])
-    return f"""<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Remote SE job scan</title>
-<style>body{{font-family:Arial,sans-serif;margin:24px;color:#222;font-size:14px}}table{{border-collapse:collapse;width:100%;margin-bottom:18px}}
-th,td{{border-bottom:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}}th{{background:#f3f3f3}}
-h2{{margin-top:28px}}.none{{color:#777}}.meta{{color:#666;font-size:12px}}</style></head><body>
-<h1>Remote Sales/Solutions Engineer roles</h1>
-<p class="meta">Scanned {datetime.now():%Y-%m-%d %H:%M}. Filters: remote and open to Denver, CO; top of pay range ≥ ${CFG['min_pay_top']:,}; no individual quota; no required drug test or government clearance
-({len(SCREEN_DROPS['drug test'])} and {len(SCREEN_DROPS['government clearance'])} roles dropped for those this scan).
-Checked {stats['jobs_seen']:,} postings from {stats['boards_ok']} company job boards plus Himalayas, Remote OK and Remotive.
-Listings marked Himalayas, Remote OK or Remotive come from those sites.</p>
-<h2>⭐ Top picks ({len(picks)})</h2><p class="meta">{how}</p>{rows(list(picks), why=True)}
-<h2>Samsara ({len(samsara)})</h2><p class="meta">Every Samsara role open to Denver. {len(samsara_new)} new since last scan.</p>
-<h3>Fits your filters ({len(sam_fit)})</h3><p class="meta">Ranked by the same score as Top picks.</p>{rows(sam_fit, why=True)}
-<h3>Other Samsara roles open to Denver ({len(sam_rest)})</h3><p class="meta">Outside your main filters; the Notes column says why (for example individual quota or pay under the floor).</p>{rows(sam_rest)}
-<h2>New since last scan ({len(new)})</h2>{rows(new)}
-<h2>All current matches ({len(current)})</h2>{rows(current)}
-<h2>Pay not listed ({len(nopay)})</h2><p class="meta">Otherwise match; no pay range found in the posting.</p>{rows(nopay)}
-{f'<h2>Errors</h2><ul class="meta">{errs}</ul>' if errs else ''}
-</body></html>"""
+HOW_RANKED = ("Ranked by: customer-facing technical role (TAM, customer success/implementation engineer) over pure "
+              "pre-sales; overlap with your specialties (Apple devices, identity, education, IoT/hardware, support and "
+              "escalations); how many of your experience keywords the posting mentions; Colorado/Denver connection; pay of "
+              "$130k+ (very high pay counts against, as it suggests a more senior level); fresh listings up, listings over 60 "
+              "days old down; no travel listed scores best, more travel lower (higher pay softens it); minus points for "
+              "on-call/off-hours work, any drug-test or clearance mention, and quota, commission or location caveats; a point "
+              "for listings from the company's own job board. Use the Ranking panel to change how much each one counts.")
+
+# ---------------------------------------------------------------- recruiter contacts found in a posting
+
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+SKIP_EMAIL_RE = re.compile(r"accommodat|privacy|no-?reply|legal|eeo|accessib|disabilit|benefits|payroll|ethics|compliance"
+                           r"|security|abuse|unsubscribe|dpo|gdpr|ada\b|support@|help@|info@|press@|media@", re.I)
+PLACEHOLDER_LOCALS = {"name", "firstname", "first.last", "firstname.lastname", "yourname", "you", "email", "user",
+                      "username", "jane.doe", "john.doe", "jdoe", "someone"}
+NAME = r"([A-Z][a-z]+(?:[- ][A-Z][a-z]+){1,2})"
+CONTACT_NAME_RES = [
+    re.compile(r"\b(?:recruiter|talent (?:partner|acquisition partner)|hiring manager)\s*(?:is|will be|:|-|–)\s*" + NAME),
+    re.compile(r"\b(?:reach out to|contact|email|connect with)\s+" + NAME + r"\b(?=[^.]{0,40}\b(?:recruit|talent|hiring|apply|application|questions)\b)"),
+    re.compile(NAME + r",?\s+(?:our|the)\s+(?:recruiter|technical recruiter|talent partner|hiring manager)\b"),
+]
+
+
+def contacts_from_text(desc):
+    """Names and emails a posting gives for its recruiter or hiring manager (accommodation/privacy addresses skipped)."""
+    out, seen = [], set()
+    desc = desc or ""
+    for m in EMAIL_RE.finditer(desc):
+        e = m.group(0).rstrip(".")
+        # The sentence holding the email (". " ends a sentence; the email's own dots don't).
+        start = max(desc.rfind(". ", 0, m.start()), desc.rfind("? ", 0, m.start()), desc.rfind("! ", 0, m.start())) + 1
+        end = desc.find(". ", m.end())
+        around = desc[start:end if end != -1 else len(desc)]
+        local = e.split("@")[0].lower()
+        if (SKIP_EMAIL_RE.search(e) or re.search(r"accommodat|disabilit|privacy|reasonable adjust", around, re.I)
+                or local in PLACEHOLDER_LOCALS or re.search(r"example\.(?:com|org)$", e, re.I)
+                or re.search(r"\b(?:e\.g\.|for example|such as)[^.]{0,30}$", desc[max(0, m.start() - 40):m.start()], re.I)):
+            continue
+        if e.lower() not in seen:
+            seen.add(e.lower())
+            out.append({"type": "email", "value": e, "context": around.strip()[:200]})
+    for rx in CONTACT_NAME_RES:
+        for m in rx.finditer(desc):
+            name = m.group(1)
+            if name.lower() not in seen and not re.match(r"(?:The|Our|We|You|Please|Talent|Hiring|Human)\b", name):
+                seen.add(name.lower())
+                out.append({"type": "name", "value": name, "context": desc[max(0, m.start() - 60):m.end() + 60].strip()})
+    return out[:6]
+
+# ---------------------------------------------------------------- tracker (statuses, notes, hidden, settings)
+
+STATUSES = ["", "interested", "applied", "interviewing", "offer", "rejected", "withdrawn"]
+SNAPSHOT_KEYS = ("title", "company", "url", "pay", "location", "source")
+
+
+def load_tracker(path=None):
+    """{'roles': {...}, 'settings': {...}}; a missing file is empty, a corrupt one is set aside (never silently lost)."""
+    path = path or TRACKER
+    empty = {"roles": {}, "settings": {}}
+    if not path.exists():
+        return empty
+    try:
+        d = json.loads(path.read_text())
+        if not isinstance(d, dict):
+            raise ValueError("not an object")
+    except (ValueError, OSError) as e:
+        bad = path.with_name(f"{path.name}.bad-{datetime.now():%Y%m%d-%H%M%S}")
+        path.rename(bad)
+        log(f"tracker.json unreadable ({e}); moved to {bad.name}")
+        return empty
+    d.setdefault("roles", {})
+    d.setdefault("settings", {})
+    return d
+
+
+def save_tracker(d, path=None):
+    """Atomic write: a crash mid-save can't leave a half-written file."""
+    path = path or TRACKER
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False))
+    os.replace(tmp, path)
+
+
+def tracker_settings_into_cfg(cfg, tracker):
+    """Page settings (weight multipliers, Top picks count, per-company limit) override config for this scan."""
+    st = tracker.get("settings") or {}
+    tp = cfg.setdefault("top_picks", {})
+    if isinstance(st.get("weights"), dict):
+        tp["weights"] = st["weights"]
+    for k_set, k_cfg in (("top_count", "count"), ("max_per_company", "max_per_company")):
+        if isinstance(st.get(k_set), int):
+            tp[k_cfg] = st[k_set]
+
+
+def due_followups(tracker, today=None):
+    today = today or date.today().isoformat()
+    return sorted(((k, r) for k, r in tracker.get("roles", {}).items()
+                   if r.get("status") == "applied" and r.get("followup_due") and r["followup_due"] <= today),
+                  key=lambda kr: kr[1]["followup_due"])
+
+
+def apply_role_change(tracker, key, changes, today=None):
+    """Validate and apply one role update from the page. Returns the updated record ({} if it was cleared).
+    Raises ValueError on bad input."""
+    today = today or date.today().isoformat()
+    if not isinstance(key, str) or not 0 < len(key) <= 400 or not isinstance(changes, dict):
+        raise ValueError("bad key or changes")
+    roles = tracker.setdefault("roles", {})
+    rec = dict(roles.get(key) or {})
+    for field, val in changes.items():
+        if field == "status":
+            if val not in STATUSES:
+                raise ValueError("bad status")
+            if val != rec.get("status", ""):
+                rec["status"], rec["status_date"] = val, today
+                rec.setdefault("history", []).append([val, today])
+                if val == "applied":
+                    rec.setdefault("applied_date", today)
+                    days = int((tracker.get("settings") or {}).get("followup_days", 7))
+                    rec["followup_due"] = (date.fromisoformat(today) + timedelta(days=days)).isoformat()
+                else:
+                    rec.pop("followup_due", None)  # interviewing/rejected/etc.: no follow-up reminder
+        elif field == "note":
+            if not isinstance(val, str) or len(val) > 5000:
+                raise ValueError("bad note")
+            rec["note"] = val
+        elif field == "hidden":
+            if not isinstance(val, bool):
+                raise ValueError("bad hidden")
+            rec["hidden"] = val
+        elif field == "followup_due":
+            if val is not None and not (isinstance(val, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", val)):
+                raise ValueError("bad followup_due")
+            if val is None:
+                rec.pop("followup_due", None)
+                rec["followed_up"] = today
+            else:
+                rec["followup_due"] = val
+        elif field == "snapshot":
+            if not isinstance(val, dict):
+                raise ValueError("bad snapshot")
+            snap = {k: val[k] for k in SNAPSHOT_KEYS if isinstance(val.get(k), (str, int, float)) and len(str(val[k])) <= 500}
+            rec["snapshot"] = snap
+        else:
+            raise ValueError(f"unknown field {field}")
+    if not rec.get("status") and not rec.get("note") and not rec.get("hidden"):
+        roles.pop(key, None)
+        return {}
+    roles[key] = rec
+    return rec
+
+
+def apply_settings_change(tracker, changes):
+    if not isinstance(changes, dict):
+        raise ValueError("bad settings")
+    st = tracker.setdefault("settings", {})
+    cats = {k for k, _ in SCORE_CATEGORIES}
+    for field, val in changes.items():
+        if field == "weights":
+            if not isinstance(val, dict) or not all(k in cats and isinstance(v, (int, float)) and 0 <= v <= 3
+                                                    for k, v in val.items()):
+                raise ValueError("bad weights")
+            st["weights"] = {k: round(float(v), 2) for k, v in val.items()}
+        elif field == "dark":
+            if val not in (True, False, None):
+                raise ValueError("bad dark")
+            st["dark"] = val
+        elif field in ("followup_days", "top_count", "max_per_company"):
+            lo, hi = {"followup_days": (1, 60), "top_count": (1, 50), "max_per_company": (1, 10)}[field]
+            if not isinstance(val, int) or isinstance(val, bool) or not lo <= val <= hi:
+                raise ValueError(f"bad {field}")
+            st[field] = val
+        elif field == "reset_weights":
+            st.pop("weights", None)
+        else:
+            raise ValueError(f"unknown setting {field}")
+    return st
+
+# ---------------------------------------------------------------- report page
+
+
+def role_record(j, sections):
+    pay = j.get("pay_max")
+    return {"key": j["key"], "title": j["title"], "company": j["company"],
+            "location": "Remote (US)" if "restrictions" in j else j.get("location", ""),
+            "pay": round(pay) if pay else None, "posted": j.get("posted"), "first_seen": j.get("first_seen"),
+            "listed": listed(j), "source": j["source"], "url": j.get("url", ""), "flags": list(j.get("flags", [])),
+            "parts": j.get("parts", {}), "sections": sections,
+            "contacts": contacts_from_text(j.get("description"))}
+
+
+def report_data(new, current, nopay, stats, samsara=(), samsara_new=()):
+    """Everything the interactive page needs, as one JSON-able dict."""
+    roles = {}
+    new_keys = {j["key"] for j in new}
+    for j in current:
+        roles[j["key"]] = role_record(j, ["match"] + (["new"] if j["key"] in new_keys else []))
+    for j in nopay:
+        roles[j["key"]] = role_record(j, ["nopay"])
+    sam_new = {j["key"] for j in samsara_new}
+    for j in samsara:
+        r = roles.get(j["key"]) or role_record(j, [])
+        r["sections"].append("samsara")
+        r["samsara_flags"] = list(j["flags"])
+        r["samsara_fits"] = bool(j.get("fits"))
+        r["samsara_new"] = j["key"] in sam_new
+        roles[j["key"]] = r
+    cfg_tp = CONFIG_DEFAULTS.get("top_picks") or {}
+    return {
+        "scanned": f"{datetime.now():%Y-%m-%d %H:%M}",
+        "today": date.today().isoformat(),
+        "filters": (f"Remote and open to Denver, CO; top of pay range ≥ ${CFG['min_pay_top']:,}; no individual quota; "
+                    f"no required drug test or government clearance ({len(SCREEN_DROPS['drug test'])} and "
+                    f"{len(SCREEN_DROPS['government clearance'])} roles dropped for those this scan)."),
+        "checked": (f"Checked {stats['jobs_seen']:,} postings from {stats['boards_ok']} company job boards plus Himalayas, "
+                    f"Remote OK and Remotive. Listings marked Himalayas, Remote OK or Remotive come from those sites."),
+        "how": HOW_RANKED,
+        "categories": SCORE_CATEGORIES,
+        "statuses": STATUSES,
+        # Config-file values; the page's Reset goes back to these (tracker.json settings override them).
+        "defaults": {"top_count": cfg_tp.get("count", 8), "max_per_company": cfg_tp.get("max_per_company", 2),
+                     "followup_days": 7},
+        "errors": stats["errors"][:30],
+        "roles": list(roles.values()),
+    }
+
+
+def render_report(data):
+    """Fill the page template with the scan data (as JSON inside a <script> tag)."""
+    blob = json.dumps(data).replace("</", "<\\/")  # can't close the script tag early
+    return TEMPLATE.read_text().replace("/*__DATA__*/null", blob, 1)
 
 
 def notify(summary, body):
     subprocess.run(["notify-send", "-u", "normal", "-a", "Job scan", summary, body], check=False)
 
 
+# ---------------------------------------------------------------- local server for the interactive report
+
+class ReportHandler(BaseHTTPRequestHandler):
+    """Serves report.html and saves page changes to tracker.json. Bound to 127.0.0.1 only; writes must carry
+    the X-Job-Scan header and come from this page's own origin, so other websites can't change your data."""
+    lock = threading.Lock()
+    tracker_path = None   # set by serve(); tests point it at a temp file
+    report_path = None
+    MAX_BODY = 64 * 1024
+
+    def log_message(self, fmt, *args):  # keep the terminal quiet
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", f"{ctype}; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _host_ok(self):
+        port = self.server.server_address[1]
+        return self.headers.get("Host", "") in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, {"error": "bad host"})
+        path = self.path.split("?")[0]
+        if path in ("/", "/report.html"):
+            rp = self.report_path or REPORT
+            if not rp.exists():
+                return self._send(404, b"No report yet: run scan_jobs.py first.", "text/plain")
+            return self._send(200, rp.read_bytes(), "text/html")
+        if path == "/api/state":
+            with self.lock:
+                return self._send(200, load_tracker(self.tracker_path))
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        port = self.server.server_address[1]
+        origin = self.headers.get("Origin")
+        if (not self._host_ok() or self.headers.get("X-Job-Scan") != "1"
+                or (origin is not None and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"))):
+            return self._send(403, {"error": "forbidden"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if not 0 < n <= self.MAX_BODY:
+            return self._send(413, {"error": "body too large or empty"})
+        try:
+            body = json.loads(self.rfile.read(n))
+        except ValueError:
+            return self._send(400, {"error": "bad json"})
+        path = self.path.split("?")[0]
+        with self.lock:
+            tracker = load_tracker(self.tracker_path)
+            try:
+                if path == "/api/role":
+                    result = apply_role_change(tracker, body.get("key"), body.get("changes"))
+                elif path == "/api/settings":
+                    result = apply_settings_change(tracker, body.get("changes"))
+                else:
+                    return self._send(404, {"error": "not found"})
+            except (ValueError, TypeError, AttributeError) as e:
+                return self._send(400, {"error": str(e)})
+            save_tracker(tracker, self.tracker_path)
+        return self._send(200, {"ok": True, "result": result})
+
+
+def serve(port=SERVE_PORT, open_browser=True):
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), ReportHandler)
+    except OSError:
+        print(f"Port {port} is busy — the report server may already be running. Open http://127.0.0.1:{port}/")
+        return 1
+    url = f"http://127.0.0.1:{port}/"
+    print(f"Report at {url}  (changes save to {TRACKER.name}; press Ctrl+C to stop)")
+    if open_browser:
+        subprocess.run(["xdg-open", url], check=False)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    finally:
+        httpd.server_close()
+    return 0
+
+
 def main():
     global CFG
     CFG = json.loads(CONFIG.read_text())
+    CONFIG_DEFAULTS.clear()
+    CONFIG_DEFAULTS.update(json.loads(CONFIG.read_text()))
+    if "--serve" in sys.argv and "--open" not in sys.argv and "--dry-run" not in sys.argv:
+        return serve()  # just serve the existing report; no scan
     dry, quiet = "--dry-run" in sys.argv, "--no-notify" in sys.argv
     stats = {"errors": [], "jobs_seen": 0, "boards_ok": 0}
     data = load_companies()
@@ -1152,6 +1458,10 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
     matches = sorted((j for j in best.values() if j["bucket"] == "match"), key=lambda j: -j["pay_max"])
     nopay = sorted((j for j in best.values() if j["bucket"] == "nopay"), key=lambda j: j["company"].lower())
 
+    tracker = load_tracker()
+    tracker_settings_into_cfg(CFG, tracker)
+    hidden = {k for k, r in tracker["roles"].items() if r.get("hidden")}
+
     first_run = not SEEN.exists()
     state = json.loads(SEEN.read_text()) if SEEN.exists() else {}
     if isinstance(state, list):
@@ -1162,21 +1472,21 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
     for j in matches + nopay:
         first_seen.setdefault(j["key"], today)
         j["first_seen"] = first_seen[j["key"]]
-        j["score"], j["why"] = score(j)
-    picks = top_picks(matches)
+        j["score"], j["why"], j["parts"] = score(j)
+    picks = top_picks([j for j in matches if j["key"] not in hidden])
     samsara = samsara_roles(jobs)
     match_keys = {j["key"] for j in matches}
     for j in samsara:
         first_seen.setdefault(j["key"], today)
         j["first_seen"] = first_seen[j["key"]]
         j["fits"] = j["key"] in match_keys
-        j["score"], j["why"] = score(j)
+        j["score"], j["why"], j["parts"] = score(j)
     # Roles that pass the main filters first (by ranking score), then the rest (also by score).
     samsara.sort(key=lambda j: (not j["fits"], -j["score"], -(j.get("pay_max") or 0)))
     samsara_baseline = "samsara_seen" not in state  # first run with this section: no alert flood
     samsara_seen = set(state.get("samsara_seen", []))
-    samsara_new = [] if samsara_baseline else [j for j in samsara if j["key"] not in samsara_seen]
-    new = [j for j in matches if j["key"] not in seen]
+    samsara_new = [] if samsara_baseline else [j for j in samsara if j["key"] not in samsara_seen and j["key"] not in hidden]
+    new = [j for j in matches if j["key"] not in seen and j["key"] not in hidden]
     # The first run where Himalayas actually returns jobs is a quiet baseline for its listings, so a
     # source coming online doesn't produce a flood of "new" alerts for roles that were already open.
     hima_baseline = bool(hima) and not state.get("himalayas_baselined")
@@ -1195,11 +1505,12 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
         print(summary)
         print("== TOP PICKS ==")
         for j in picks:
-            print(f"  [{j['score']:>2}] ${j['pay_max']:>9,.0f} | {listed(j):>18} | {j['title']} | {j['company']} | {'; '.join(j['why'])} | {'; '.join(j['flags'])}")
+            parts = " ".join(f"{k}{v['pts']:+g}" for k, v in j["parts"].items())
+            print(f"  [{j['score']:>4}] ${j['pay_max']:>9,.0f} | {listed(j):>18} | {j['title']} | {j['company']} | {parts} | {'; '.join(j['flags'])}")
         print("== SAMSARA ==")
         for j in samsara:
             pay = f"${j['pay_max']:,.0f}" if j.get("pay_max") else "—"
-            print(f"  {'FITS' if j['fits'] else '    '} [{j['score']:>2}] {pay:>10} | {listed(j):>18} | {j['title']} | {j['location'][:50]} | {'; '.join(j['flags'])}")
+            print(f"  {'FITS' if j['fits'] else '    '} [{j['score']:>4}] {pay:>10} | {listed(j):>18} | {j['title']} | {j['location'][:50]} | {'; '.join(j['flags'])}")
         print("== ALL ==")
         for j in matches:
             print(f"{'NEW ' if j in new else '    '}${j['pay_max']:>9,.0f} | {j['title']} | {j['company']} | {j['location'][:60]} | {j['source']} | {'; '.join(j['flags'])} | {j['url']}")
@@ -1211,7 +1522,7 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
         COMPANIES.write_text(json.dumps(data, indent=1))
         return 0
 
-    REPORT.write_text(render_report(new, matches, nopay, stats, picks, samsara, samsara_new))
+    REPORT.write_text(render_report(report_data(new, matches, nopay, stats, samsara, samsara_new)))
     COMPANIES.write_text(json.dumps(data, indent=1))
     current = {j["key"] for j in matches + nopay + samsara}
     samsara_ok = any(s.startswith("samsara") for s, _ in boards) and not any(e.startswith("samsara:") for e in stats["errors"])
@@ -1220,7 +1531,7 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
                                 else sorted(samsara_seen),
                                 "first_seen": {k: v for k, v in first_seen.items() if k in current},
                                 "himalayas_baselined": state.get("himalayas_baselined", False) or bool(hima)}, indent=0))
-    if "--open" in sys.argv:
+    if "--open" in sys.argv and "--serve" not in sys.argv:
         subprocess.run(["xdg-open", str(REPORT)], check=False)
     log(summary)
     print(summary)
@@ -1243,13 +1554,23 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
         if hima_baseline_count:
             notify(f"Himalayas added {hima_baseline_count} current remote SE roles",
                    f"First successful Himalayas scan; these are already-open roles, listed in the report. Report: {REPORT}")
+        due = due_followups(tracker)
+        if due:
+            lines = [f"• {(r.get('snapshot') or {}).get('title', k)} — {(r.get('snapshot') or {}).get('company', '')}"
+                     for k, r in due[:3]]
+            notify(f"{len(due)} application follow-up(s) due",
+                   "\n".join(lines) + "\n\nOpen the report's Follow-ups section for contact search links.")
         if failed_sources:
             notify("Job scan had errors", f"{len(stats['errors'])} sources failed. See {LOG}")
     return 0
 
 
 CFG = {"min_pay_top": 100000}
+CONFIG_DEFAULTS = {}  # config.json as read, before tracker.json settings are applied
 SCREEN_DROPS = {"drug test": set(), "government clearance": set()}  # job keys dropped for these, for the summary
 
 if __name__ == "__main__":
-    sys.exit(main())
+    rc = main()
+    if rc == 0 and "--serve" in sys.argv and "--open" in sys.argv and "--dry-run" not in sys.argv:
+        rc = serve()  # scan finished: now serve the fresh report
+    sys.exit(rc)
