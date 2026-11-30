@@ -8,6 +8,8 @@ scan.log
 seen.json
 companies.json
 *.cache.json
+tracker.json
+tracker.json.*
 
 # Python
 __pycache__/

@@ -25,10 +25,13 @@ Built with [Claude Code](https://claude.com/claude-code). Python standard librar
 # optional: Himalayas API key (https://himalayas.app/api-keys)
 echo '{"himalayas_api_key": "YOUR_KEY"}' > secrets.json && chmod 600 secrets.json
 
-python3 -I test_filters.py           # run the filter tests
+python3 -I test_filters.py           # run the Python tests
+node test_report.js                  # run the report page's JavaScript tests (optional; needs Node)
 python3 -I scan_jobs.py --validate   # check which seed companies have job boards
 python3 -I scan_jobs.py --dry-run    # fetch + filter, print results only
-python3 -I scan_jobs.py --open       # real run: writes report.html and opens it
+python3 -I scan_jobs.py --open --serve   # real run, then serve the interactive report (recommended)
+python3 -I scan_jobs.py --serve          # serve the existing report without scanning
+python3 -I scan_jobs.py --open           # real run, open report.html directly (read-only)
 ```
 
 When run in a terminal, a status line shows which step is running (job boards, Himalayas search and page, other sources, filtering) with counts and elapsed time.
@@ -36,6 +39,22 @@ When run in a terminal, a status line shows which step is running (job boards, H
 Settings (pay floors, title rules, keywords, Himalayas queries, top-picks count) are in `config.json`.
 
 ## Report
+
+### Interactive tracking
+
+With `--serve`, the report opens at `http://127.0.0.1:8765/` (local only; Ctrl+C stops it) and becomes a tracker:
+
+- **Status** on every role (Interested, Applied, Interviewing, Offer, Rejected, Withdrawn), with a dated history. Applied roles stay listed under **My applications** even after the posting disappears.
+- **Follow-ups:** marking a role Applied starts a countdown (7 days by default, adjustable in Settings). Due follow-ups show at the top of the page and trigger a desktop notification on the next scan. **Find contacts** shows any recruiter name or email in the posting, search links to check yourself, a copyable research request for Claude, and a follow-up email draft. Nothing scrapes LinkedIn or people-search sites.
+- **Notes** on each role, saved automatically.
+- **Hide** roles you don't want: they leave every section and stop triggering alerts (unhide them from the Hidden section).
+- **Filter and search** by text, status, company and source; new-only and has-pay toggles; sort by pay, score, listing age or company. Filters are kept in the page address, so a filtered view can be bookmarked.
+- **Ranking panel:** a 0×–3× slider for each part of the score. Top picks re-rank instantly, and the next scan uses the same weights.
+- **Dark mode** toggle (follows the system setting until you choose).
+
+Everything you set is saved in `tracker.json` (git-ignored). Opening `report.html` directly as a file still works, but read-only.
+
+### Sections
 
 `report.html` starts with **Top picks**: a short list ranked by a transparent score. It favors customer-facing technical roles, overlap with your specialties, Colorado connections, realistic pay, fresh listings, and no quota, location or travel caveats. Each pick shows why it scored well. After that come new-since-last-scan roles, all current matches, and matches with no listed pay. Every row shows how long the role has been listed (from the source's posting date, or the date the scan first saw it).
 

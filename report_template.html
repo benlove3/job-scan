@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Remote SE job scan</title>
+<style>
+:root {
+  --bg:#ffffff; --fg:#222; --muted:#666; --line:#ddd; --head:#f3f3f3; --panel:#f6f7f9; --accent:#2f6fb3;
+  --link:#1a55a0; --good:#2e7d32; --warn:#9a5b00; --bad:#c62828; --chip:#eef2f7; --hover:#f8fafc; --input:#fff;
+  --badge-new:#e3f2e5; --badge-due:#fdecea; --badge-soon:#fff4e0; --shadow:rgba(0,0,0,.15);
+}
+html[data-theme="dark"] {
+  --bg:#15171b; --fg:#e3e5e8; --muted:#9aa0a8; --line:#30343b; --head:#22252b; --panel:#1c1f24; --accent:#6ea8ff;
+  --link:#8ab4ff; --good:#6cc070; --warn:#ffb74d; --bad:#ef7070; --chip:#262a31; --hover:#1b1e23; --input:#202329;
+  --badge-new:#1f3a24; --badge-due:#4a2020; --badge-soon:#43361b; --shadow:rgba(0,0,0,.6);
+}
+html { color-scheme: light; } html[data-theme="dark"] { color-scheme: dark; }
+body { background:var(--bg); color:var(--fg); font-family:Arial, sans-serif; margin:0; font-size:14px; }
+a { color:var(--link); }
+header { padding:18px 24px 6px; }
+h1 { margin:0 0 6px; font-size:24px; }
+h2 { margin:28px 0 6px; font-size:19px; }
+h3 { margin:18px 0 6px; font-size:16px; }
+main { padding:0 24px 48px; }
+.meta { color:var(--muted); font-size:12px; margin:4px 0; }
+.none { color:var(--muted); }
+code { background:var(--chip); padding:1px 4px; border-radius:3px; }
+.banner { margin:8px 0 0; padding:8px 12px; border-radius:4px; font-size:13px; }
+.banner.warn { background:var(--badge-soon); }
+.toolbar { position:sticky; top:0; z-index:5; background:var(--panel); border-bottom:1px solid var(--line);
+  padding:8px 24px; display:flex; flex-wrap:wrap; gap:8px; align-items:center; box-shadow:0 1px 3px var(--shadow); }
+.toolbar input[type=search] { min-width:240px; }
+input, select, button, textarea { font:inherit; font-size:13px; color:var(--fg); background:var(--input);
+  border:1px solid var(--line); border-radius:4px; padding:4px 6px; }
+button { cursor:pointer; background:var(--chip); }
+button:hover { border-color:var(--accent); }
+button:disabled, select:disabled { opacity:.5; cursor:not-allowed; }
+label { font-size:13px; white-space:nowrap; }
+#flash { font-size:12px; margin-left:auto; }
+#flash.ok { color:var(--good); } #flash.bad { color:var(--bad); } #flash.warn { color:var(--warn); }
+.panel { background:var(--panel); border-bottom:1px solid var(--line); padding:12px 24px; }
+.sliders { display:grid; grid-template-columns:repeat(auto-fill, minmax(290px, 1fr)); gap:6px 24px; margin:8px 0; }
+.sliders label { display:grid; grid-template-columns:170px 1fr 42px; gap:8px; align-items:center; white-space:normal; }
+.sliders output { font-variant-numeric:tabular-nums; text-align:right; }
+table { border-collapse:collapse; width:100%; margin-bottom:14px; font-size:13px; }
+th, td { border-bottom:1px solid var(--line); padding:5px 6px; text-align:left; vertical-align:top; }
+th { background:var(--head); position:sticky; top:var(--toolbar-h, 46px); z-index:1; }
+tr:hover td { background:var(--hover); }
+td.num { white-space:nowrap; font-variant-numeric:tabular-nums; }
+td.loc { max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+td.acts { white-space:nowrap; }
+td.acts button { padding:2px 6px; }
+.badge { display:inline-block; font-size:11px; padding:1px 6px; border-radius:9px; margin-left:4px; background:var(--chip); }
+.badge.new { background:var(--badge-new); } .badge.due { background:var(--badge-due); font-weight:bold; }
+.badge.soon { background:var(--badge-soon); } .badge.closed { background:var(--badge-due); }
+.score { cursor:help; border-bottom:1px dotted var(--muted); }
+tr.noterow td { background:var(--panel); }
+tr.noterow textarea { width:100%; min-height:60px; box-sizing:border-box; }
+details summary { cursor:pointer; font-weight:bold; margin:20px 0 6px; font-size:16px; }
+dialog { background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; max-width:720px;
+  width:92vw; box-shadow:0 6px 30px var(--shadow); }
+dialog::backdrop { background:rgba(0,0,0,.45); }
+dialog textarea { width:100%; min-height:150px; box-sizing:border-box; }
+dialog li { margin-bottom:4px; }
+.row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:8px 0; }
+.status-applied { color:var(--accent); font-weight:bold; } .status-offer { color:var(--good); font-weight:bold; }
+.status-rejected, .status-withdrawn { color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Remote Sales/Solutions Engineer roles</h1>
+  <p class="meta" id="meta"></p>
+  <div id="banner"></div>
+</header>
+
+<div class="toolbar" id="toolbar">
+  <input type="search" id="q" placeholder="Search title, company, notes…" aria-label="Search">
+  <select id="f-status" aria-label="Status filter"></select>
+  <select id="f-company" aria-label="Company filter"></select>
+  <select id="f-source" aria-label="Source filter"></select>
+  <label><input type="checkbox" id="f-new"> New only</label>
+  <label><input type="checkbox" id="f-pay"> Has pay</label>
+  <select id="sort" aria-label="Sort">
+    <option value="pay">Sort: pay</option><option value="score">Sort: score</option>
+    <option value="newest">Sort: newest listing</option><option value="company">Sort: company</option>
+  </select>
+  <button id="b-rank" type="button">⚖ Ranking</button>
+  <button id="b-settings" type="button">⚙ Settings</button>
+  <button id="b-theme" type="button">🌙 Dark</button>
+  <span id="flash" role="status"></span>
+</div>
+
+<div class="panel" id="ranking" hidden>
+  <b>Ranking weights</b>
+  <span class="meta">— how much each part of the score counts (0× ignores it, 1× is normal, 3× triples it).
+  Top picks and scores update instantly; your choices are saved and used by the next scan too.</span>
+  <div class="sliders" id="sliders"></div>
+  <div class="row">
+    <label>Top picks shown <input type="number" id="top-count" min="1" max="50" style="width:60px"></label>
+    <label>Max per company <input type="number" id="per-company" min="1" max="10" style="width:60px"></label>
+    <button type="button" id="b-reset">Reset to defaults</button>
+  </div>
+</div>
+
+<div class="panel" id="settings" hidden>
+  <b>Settings</b>
+  <div class="row">
+    <label>Follow up after <input type="number" id="fu-days" min="1" max="60" style="width:60px"> days</label>
+    <span class="meta">(applies to roles you mark Applied from now on)</span>
+  </div>
+</div>
+
+<main id="app"></main>
+<dialog id="contacts"></dialog>
+
+<script>
+const DATA = /*__DATA__*/null;
+
+// BEGIN PURE — functions without page access; test_report.js runs these with Node.
+const STATUS_LABELS = { "": "—", interested: "Interested", applied: "Applied", interviewing: "Interviewing",
+                        offer: "Offer", rejected: "Rejected", withdrawn: "Withdrawn" };
+
+function weightedScore(parts, weights) {
+  let t = 0;
+  for (const k in (parts || {})) {
+    const w = weights && weights[k] !== undefined ? Number(weights[k]) : 1;
+    t += parts[k].pts * w;
+  }
+  return Math.round(t * 10) / 10;
+}
+
+function normCompany(s) {
+  s = (s || "").toLowerCase().replace(/\b(inc|llc|ltd|corp|corporation|co|company|technologies|technology|labs|hq)\b\.?/g, "");
+  return s.replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function rankTop(roles, weights, count, perCompany) {
+  const ranked = roles.slice().sort((a, b) =>
+    (weightedScore(b.parts, weights) - weightedScore(a.parts, weights)) || ((b.pay || 0) - (a.pay || 0)));
+  const out = [], per = {};
+  for (const r of ranked) {
+    const c = normCompany(r.company);
+    if ((per[c] || 0) >= perCompany) continue;
+    per[c] = (per[c] || 0) + 1;
+    out.push(r);
+    if (out.length >= count) break;
+  }
+  return out;
+}
+
+function daysBetween(fromStr, toStr) {
+  return Math.round((Date.parse(toStr + "T00:00:00Z") - Date.parse(fromStr + "T00:00:00Z")) / 86400000);
+}
+
+function addDays(dateStr, n) {
+  return new Date(Date.parse(dateStr + "T00:00:00Z") + n * 86400000).toISOString().slice(0, 10);
+}
+
+function dueLabel(due, today) {
+  const n = daysBetween(today, due);
+  if (n < 0) return { text: `overdue ${-n} day${n === -1 ? "" : "s"}`, cls: "due" };
+  if (n === 0) return { text: "due today", cls: "due" };
+  return { text: `due in ${n} day${n === 1 ? "" : "s"}`, cls: "soon" };
+}
+
+function sourceName(s) { return (s || "").split(" (")[0]; }
+
+function roleMatches(role, rec, f) {
+  rec = rec || {};
+  if (f.q) {
+    const hay = [role.title, role.company, role.location, rec.note || ""].join(" ").toLowerCase();
+    for (const w of f.q.toLowerCase().split(/\s+/).filter(Boolean)) if (!hay.includes(w)) return false;
+  }
+  const st = rec.status || "";
+  if (f.status === "tracked") { if (!st) return false; }
+  else if (f.status === "untracked") { if (st) return false; }
+  else if (f.status && st !== f.status) return false;
+  if (f.company && normCompany(role.company) !== f.company) return false;
+  if (f.source && sourceName(role.source) !== f.source) return false;
+  if (f.newOnly && !(role.sections || []).includes("new") && !role.samsara_new) return false;
+  if (f.hasPay && !role.pay) return false;
+  return true;
+}
+
+function sortRoles(list, how, weights) {
+  const c = list.slice(), when = r => r.posted || r.first_seen || "";
+  if (how === "score") c.sort((a, b) => (weightedScore(b.parts, weights) - weightedScore(a.parts, weights)) || ((b.pay || 0) - (a.pay || 0)));
+  else if (how === "newest") c.sort((a, b) => when(b).localeCompare(when(a)));
+  else if (how === "company") c.sort((a, b) => a.company.toLowerCase().localeCompare(b.company.toLowerCase()));
+  else c.sort((a, b) => (b.pay || 0) - (a.pay || 0));
+  return c;
+}
+
+function searchLinks(role) {
+  const c = role.company, t = role.title, e = encodeURIComponent;
+  return [
+    { label: `LinkedIn people search: “${c} recruiter”`, url: `https://www.linkedin.com/search/results/people/?keywords=${e(c + " recruiter")}` },
+    { label: `LinkedIn people search: “${c} talent acquisition”`, url: `https://www.linkedin.com/search/results/people/?keywords=${e(c + " talent acquisition")}` },
+    { label: `Web search: recruiter for this role`, url: `https://duckduckgo.com/?q=${e(`"${c}" (recruiter OR "talent acquisition") "${t}"`)}` },
+    { label: `Web search: hiring manager for this team`, url: `https://duckduckgo.com/?q=${e(`"${c}" "${t}" "hiring manager"`)}` },
+  ];
+}
+
+function claudePrompt(role, rec) {
+  return `Help me follow up on a job application. I applied for "${role.title}" at ${role.company}` +
+    `${rec && rec.applied_date ? " on " + rec.applied_date : ""} (posting: ${role.url || "n/a"}). ` +
+    `Search the web for the recruiter or hiring manager for this role (public LinkedIn profiles, the company's ` +
+    `careers/team pages, press). List names, titles, and the best professional way to contact each, with sources. ` +
+    `Don't guess email addresses.`;
+}
+
+function followupEmail(role, rec) {
+  const when = rec && rec.applied_date ? ` on ${rec.applied_date}` : "";
+  return `Subject: Following up on my ${role.title} application\n\n` +
+    `Hi [Name],\n\n` +
+    `I applied for the ${role.title} role at ${role.company}${when} and wanted to follow up. ` +
+    `I'm very interested in the position — [one sentence on why you're a fit].\n\n` +
+    `I'd welcome the chance to talk about how my experience could help your team. ` +
+    `Thank you for your time!\n\n[Your name]\n[Your email]`;
+}
+// END PURE
+
+// ------------------------------------------------------------------ page state
+const S = {
+  tracker: { roles: {}, settings: {} },
+  online: false,
+  f: { q: "", status: "", company: "", source: "", newOnly: false, hasPay: false, sort: "pay" },
+  openNotes: new Set(),
+  hiddenOpen: false,
+};
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const safeUrl = u => /^https?:\/\//i.test(u || "") ? u : "#";
+const money = n => n ? "$" + Number(n).toLocaleString("en-US") : "—";
+const fmtPts = n => (n > 0 ? "+" : "") + n;
+const rec = key => S.tracker.roles[key] || {};
+const BY_KEY = {};          // key -> role (current roles, plus snapshots of tracked roles no longer in the scan)
+const SCAN_KEYS = new Set(); // keys present in this scan
+
+function settings() {
+  const st = S.tracker.settings || {};
+  return {
+    weights: st.weights || {},
+    top_count: st.top_count ?? DATA.defaults.top_count,
+    max_per_company: st.max_per_company ?? DATA.defaults.max_per_company,
+    followup_days: st.followup_days ?? DATA.defaults.followup_days,
+    dark: st.dark ?? null,
+  };
+}
+
+let flashTimer;
+function flash(msg, cls) {
+  const el = $("flash");
+  el.textContent = msg; el.className = cls || "";
+  clearTimeout(flashTimer);
+  if (cls === "ok") flashTimer = setTimeout(() => { el.textContent = ""; }, 1500);
+}
+
+async function post(path, body) {
+  if (!S.online) { flash("Not saved — read-only mode", "warn"); return undefined; }
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Job-Scan": "1" },
+                                  body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.status);
+    flash("Saved ✓", "ok");
+    return j.result;
+  } catch (e) {
+    flash(`Not saved (${e.message}) — is the server still running?`, "bad");
+    return undefined;
+  }
+}
+
+async function setRole(key, changes, rerender = true) {
+  const r = BY_KEY[key];
+  if (changes.status && r && !r.closed) {
+    changes.snapshot = { title: r.title, company: r.company, url: r.url, pay: r.pay || "", location: r.location, source: r.source };
+  }
+  const result = await post("/api/role", { key, changes });
+  if (result === undefined) { if (rerender) render(); return; }
+  if (result && Object.keys(result).length) S.tracker.roles[key] = result; else delete S.tracker.roles[key];
+  if (rerender) render();
+}
+
+let settingsTimer;
+function saveSettingsSoon(changes) {
+  Object.assign(S.tracker.settings, changes);
+  clearTimeout(settingsTimer);
+  settingsTimer = setTimeout(() => post("/api/settings", { changes }), 400);
+}
+
+// ------------------------------------------------------------------ theme
+function effectiveDark() {
+  const d = settings().dark;
+  return d === null ? window.matchMedia("(prefers-color-scheme: dark)").matches : d;
+}
+function applyTheme() {
+  const dark = effectiveDark();
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  $("b-theme").textContent = dark ? "☀ Light" : "🌙 Dark";
+}
+
+// ------------------------------------------------------------------ roles
+function allRoles() {
+  const list = DATA.roles.slice();
+  for (const [k, r] of Object.entries(S.tracker.roles)) {
+    if (!SCAN_KEYS.has(k) && r.snapshot && (r.status || r.note)) {
+      const s = r.snapshot;
+      const role = { key: k, title: s.title || k, company: s.company || "", url: s.url || "", pay: s.pay || null,
+                     location: s.location || "", source: s.source || "", listed: "—", flags: [], parts: {},
+                     sections: [], contacts: [], closed: true };
+      BY_KEY[k] = role;
+      list.push(role);
+    }
+  }
+  return list;
+}
+
+function scoreCell(r) {
+  const w = settings().weights;
+  const lines = DATA.categories.filter(([k]) => r.parts[k]).map(([k, label]) => {
+    const m = w[k] ?? 1, p = r.parts[k].pts;
+    return `${label}: ${fmtPts(p)}${m !== 1 ? ` × ${m} = ${fmtPts(Math.round(p * m * 10) / 10)}` : ""}`;
+  });
+  return `<span class="score" title="${esc(lines.join("\n") || "no score parts")}">${weightedScore(r.parts, w)}</span>`;
+}
+
+function whyCell(r) {
+  const w = settings().weights, out = [];
+  for (const [k, label] of DATA.categories) {
+    const part = r.parts[k];
+    if (!part) continue;
+    const adj = Math.round(part.pts * (w[k] ?? 1) * 10) / 10;
+    if (!part.why && adj === 0) continue;
+    out.push(`${esc(part.why || label)}${adj ? ` (${fmtPts(adj)})` : ""}`);
+  }
+  return out.join("; ");
+}
+
+function statusSelect(r) {
+  const cur = rec(r.key).status || "";
+  const opts = DATA.statuses.map(s => `<option value="${s}"${s === cur ? " selected" : ""}>${STATUS_LABELS[s]}</option>`).join("");
+  return `<select data-act="status" data-key="${esc(r.key)}"${S.online ? "" : " disabled"} class="status-${cur}" aria-label="Status">${opts}</select>`;
+}
+
+function row(r, opt = {}) {
+  const t = rec(r.key);
+  const badges = [
+    (r.sections || []).includes("new") || (opt.samsara && r.samsara_new) ? `<span class="badge new">NEW</span>` : "",
+    r.closed ? `<span class="badge closed" title="Not in the latest scan: the posting may be closed or no longer matches">posting no longer found</span>` : "",
+    t.note ? `<span class="badge" title="${esc(t.note)}">📝</span>` : "",
+  ].join("");
+  const flags = opt.samsara ? (r.samsara_flags || []) : (r.flags || []);
+  const extra = opt.extra ? opt.extra(r) : "";
+  const hidden = !!t.hidden;
+  const html = `<tr>
+    <td><a href="${esc(safeUrl(r.url))}" target="_blank" rel="noopener noreferrer">${esc(r.title)}</a>${badges}</td>
+    <td>${esc(r.company)}</td>
+    <td class="loc" title="${esc(r.location)}">${esc(r.location)}</td>
+    <td class="num">${money(r.pay)}</td>
+    <td class="num">${esc(r.listed)}</td>
+    <td class="num">${r.closed ? "—" : scoreCell(r)}</td>
+    ${opt.why ? `<td>${whyCell(r)}</td>` : ""}
+    ${extra}
+    <td>${esc(flags.join("; "))}</td>
+    <td>${esc(sourceName(r.source))}</td>
+    <td>${statusSelect(r)}</td>
+    <td class="acts">
+      <button type="button" data-act="note" data-key="${esc(r.key)}" title="Notes">📝</button>
+      <button type="button" data-act="contacts" data-key="${esc(r.key)}" title="Find recruiter contacts">🔍</button>
+      <button type="button" data-act="${hidden ? "unhide" : "hide"}" data-key="${esc(r.key)}"${S.online ? "" : " disabled"}
+        title="${hidden ? "Show this role again" : "Hide this role from the report and from alerts"}">${hidden ? "Unhide" : "Hide"}</button>
+    </td></tr>`;
+  if (!S.openNotes.has(r.key)) return html;
+  const hist = (t.history || []).map(([s, d]) => `${STATUS_LABELS[s] || "cleared"} ${d}`).join(" → ");
+  return html + `<tr class="noterow"><td colspan="${10 + (opt.why ? 1 : 0) + (opt.extraCols || 0)}">
+    <textarea data-act="notetext" data-key="${esc(r.key)}" placeholder="Notes (saved automatically)…"${S.online ? "" : " disabled"}>${esc(t.note || "")}</textarea>
+    ${hist ? `<div class="meta">History: ${esc(hist)}</div>` : ""}</td></tr>`;
+}
+
+function table(list, opt = {}) {
+  if (!list.length) return `<p class="none">${opt.empty || "None."}</p>`;
+  return `<table><tr><th>Role</th><th>Company</th><th>Location</th><th>Pay (top)</th><th>Listed</th><th>Score</th>
+    ${opt.why ? "<th>Why it stands out</th>" : ""}${opt.extraHead || ""}<th>Notes</th><th>Source</th><th>Status</th><th></th></tr>
+    ${list.map(r => row(r, opt)).join("")}</table>`;
+}
+
+function count(shown, total) { return shown === total ? `${total}` : `${shown} of ${total}`; }
+
+// ------------------------------------------------------------------ main render
+function render() {
+  const st = settings(), w = st.weights, f = S.f, today = DATA.today;
+  const roles = allRoles();
+  const visible = r => !rec(r.key).hidden;
+  const pass = r => roleMatches(r, rec(r.key), f);
+  const sorted = list => sortRoles(list, f.sort, w);
+  const inSec = s => roles.filter(r => (r.sections || []).includes(s));
+  const out = [];
+
+  // Follow-ups
+  const fu = roles.filter(r => rec(r.key).status === "applied" && rec(r.key).followup_due)
+                  .sort((a, b) => rec(a.key).followup_due.localeCompare(rec(b.key).followup_due));
+  out.push(`<h2>🔔 Follow-ups (${fu.length})</h2>`);
+  if (!fu.length) out.push(`<p class="none">None yet. Mark a role <b>Applied</b> to start a ${st.followup_days}-day follow-up countdown.</p>`);
+  else out.push(`<table><tr><th>Role</th><th>Company</th><th>Applied</th><th>Follow-up</th><th></th></tr>` +
+    fu.map(r => {
+      const t = rec(r.key), d = dueLabel(t.followup_due, today);
+      return `<tr><td><a href="${esc(safeUrl(r.url))}" target="_blank" rel="noopener noreferrer">${esc(r.title)}</a>${r.closed ? ` <span class="badge closed">posting no longer found</span>` : ""}</td>
+        <td>${esc(r.company)}</td><td class="num">${esc(t.applied_date || "")}</td>
+        <td><span class="badge ${d.cls}">${d.text}</span> <span class="meta">${esc(t.followup_due)}</span></td>
+        <td class="acts"><button type="button" data-act="contacts" data-key="${esc(r.key)}">🔍 Find contacts</button>
+          <button type="button" data-act="fu-done" data-key="${esc(r.key)}"${S.online ? "" : " disabled"} title="I followed up; stop the reminder">✓ Followed up</button>
+          <button type="button" data-act="fu-snooze" data-key="${esc(r.key)}"${S.online ? "" : " disabled"} title="Remind me in 3 days">Snooze 3 days</button></td></tr>`;
+    }).join("") + `</table>`);
+
+  // My applications
+  const order = DATA.statuses;
+  const mine = roles.filter(r => rec(r.key).status).filter(pass)
+    .sort((a, b) => (order.indexOf(rec(a.key).status) - order.indexOf(rec(b.key).status)) ||
+                    (rec(b.key).status_date || "").localeCompare(rec(a.key).status_date || ""));
+  const mineTotal = roles.filter(r => rec(r.key).status).length;
+  out.push(`<h2>📋 My applications (${count(mine.length, mineTotal)})</h2>`);
+  out.push(table(mine, { empty: "Nothing tracked yet. Use the Status menu on any role.",
+    extraHead: "<th>Since</th>", extraCols: 1, extra: r => `<td class="num">${esc(rec(r.key).status_date || "")}</td>` }));
+
+  // Top picks (ignores the toolbar filters; respects hidden)
+  const picks = rankTop(inSec("match").filter(visible), w, st.top_count, st.max_per_company);
+  out.push(`<h2>⭐ Top picks (${picks.length})</h2><p class="meta">${esc(DATA.how)} At most ${st.max_per_company} per company. The toolbar filters don't apply here.</p>`);
+  out.push(table(picks, { why: true }));
+
+  // Samsara
+  const sam = inSec("samsara").filter(visible);
+  const samFit = sortRoles(sam.filter(r => r.samsara_fits), "score", w).filter(pass);
+  const samRest = sortRoles(sam.filter(r => !r.samsara_fits), "score", w).filter(pass);
+  out.push(`<h2>Samsara (${sam.length})</h2><p class="meta">Every Samsara role open to Denver. ${sam.filter(r => r.samsara_new).length} new since last scan.</p>`);
+  out.push(`<h3>Fits your filters (${samFit.length})</h3><p class="meta">Ranked by score.</p>` + table(samFit, { why: true, samsara: true }));
+  out.push(`<h3>Other Samsara roles open to Denver (${samRest.length})</h3><p class="meta">Outside your main filters; the Notes column says why.</p>` + table(samRest, { samsara: true }));
+
+  // New, All, Pay not listed
+  for (const [sec, title, note] of [["new", "New since last scan", ""], ["match", "All current matches", ""],
+                                    ["nopay", "Pay not listed", "Otherwise match; no pay range found in the posting."]]) {
+    const base = inSec(sec).filter(visible), list = sorted(base.filter(pass));
+    out.push(`<h2>${title} (${count(list.length, base.length)})</h2>${note ? `<p class="meta">${note}</p>` : ""}`);
+    out.push(table(list));
+  }
+
+  // Hidden
+  const hid = roles.filter(r => rec(r.key).hidden);
+  out.push(`<details id="hidden-box"${S.hiddenOpen ? " open" : ""}><summary>🙈 Hidden (${hid.length})</summary>` +
+    table(sorted(hid), { empty: "No hidden roles." }) + `</details>`);
+
+  if (DATA.errors.length) out.push(`<details><summary>Errors (${DATA.errors.length})</summary><ul class="meta">${DATA.errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul></details>`);
+
+  $("app").innerHTML = out.join("\n");
+  writeHash();
+}
+
+// ------------------------------------------------------------------ contacts dialog
+function openContacts(key) {
+  const r = BY_KEY[key], t = rec(key), dlg = $("contacts");
+  const found = (r.contacts || []).map(c => `<li><b>${esc(c.value)}</b> <span class="meta">(${c.type === "email" ? "email" : "name"} in the posting: “…${esc(c.context)}…”)</span></li>`).join("");
+  const due = t.followup_due ? dueLabel(t.followup_due, DATA.today) : null;
+  dlg.innerHTML = `
+    <h3 style="margin-top:0">Follow up: ${esc(r.title)} — ${esc(r.company)}</h3>
+    <p class="meta">${t.applied_date ? `Applied ${esc(t.applied_date)}. ` : ""}${due ? `Follow-up ${due.text}.` : ""}</p>
+    <b>From the posting</b>
+    ${found ? `<ul>${found}</ul>` : `<p class="none">The posting doesn't name a recruiter or give a contact email.</p>`}
+    <b>Search for the recruiter or hiring manager</b>
+    <ul>${searchLinks(r).map(l => `<li><a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.label)}</a></li>`).join("")}
+      ${r.url ? `<li><a href="${esc(safeUrl(r.url))}" target="_blank" rel="noopener noreferrer">Re-read the posting</a></li>` : ""}</ul>
+    <p class="meta">The scanner doesn't scrape LinkedIn or people-search sites (their terms forbid it), so these open searches for you to check yourself.
+      Or copy the request below into Claude Code and research it together.</p>
+    <div class="row"><button type="button" id="copy-claude">Copy request for Claude</button>
+      <button type="button" id="copy-email">Copy follow-up email</button><span id="copied" class="meta"></span></div>
+    <textarea id="email-draft" readonly>${esc(followupEmail(r, t))}</textarea>
+    <div class="row"><button type="button" id="close-dlg">Close</button></div>`;
+  const copy = async (text) => {
+    try { await navigator.clipboard.writeText(text); }
+    catch (e) { const ta = $("email-draft"); const old = ta.value; ta.value = text; ta.select(); document.execCommand("copy"); ta.value = old; }
+    $("copied").textContent = "Copied ✓";
+  };
+  $("copy-claude").onclick = () => copy(claudePrompt(r, t));
+  $("copy-email").onclick = () => copy(followupEmail(r, t));
+  $("close-dlg").onclick = () => dlg.close();
+  dlg.showModal();
+}
+
+// ------------------------------------------------------------------ toolbar, panels, events
+function writeHash() {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(S.f)) if (v && !(k === "sort" && v === "pay")) p.set(k, v === true ? "1" : v);
+  const h = p.toString();
+  history.replaceState(null, "", h ? "#" + h : location.pathname + location.search);
+}
+function readHash() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  for (const k of Object.keys(S.f)) if (p.has(k)) S.f[k] = typeof S.f[k] === "boolean" ? p.get(k) === "1" : p.get(k);
+}
+
+function buildToolbar() {
+  const roles = allRoles();
+  $("f-status").innerHTML = `<option value="">Any status</option><option value="tracked">Any tracked</option><option value="untracked">Not tracked</option>` +
+    DATA.statuses.filter(Boolean).map(s => `<option value="${s}">${STATUS_LABELS[s]}</option>`).join("");
+  const companies = {};
+  roles.forEach(r => { companies[normCompany(r.company)] = companies[normCompany(r.company)] || r.company; });
+  $("f-company").innerHTML = `<option value="">All companies</option>` + Object.entries(companies)
+    .sort((a, b) => a[1].toLowerCase().localeCompare(b[1].toLowerCase()))
+    .map(([k, name]) => `<option value="${esc(k)}">${esc(name)}</option>`).join("");
+  const sources = [...new Set(roles.map(r => sourceName(r.source)).filter(Boolean))].sort();
+  $("f-source").innerHTML = `<option value="">All sources</option>` + sources.map(s => `<option>${esc(s)}</option>`).join("");
+  $("q").value = S.f.q; $("f-status").value = S.f.status; $("f-company").value = S.f.company; $("f-source").value = S.f.source;
+  $("f-new").checked = S.f.newOnly; $("f-pay").checked = S.f.hasPay; $("sort").value = S.f.sort;
+
+  let qTimer;
+  $("q").addEventListener("input", e => { clearTimeout(qTimer); qTimer = setTimeout(() => { S.f.q = e.target.value.trim(); render(); }, 200); });
+  for (const [id, k] of [["f-status", "status"], ["f-company", "company"], ["f-source", "source"], ["sort", "sort"]])
+    $(id).addEventListener("change", e => { S.f[k] = e.target.value; render(); });
+  $("f-new").addEventListener("change", e => { S.f.newOnly = e.target.checked; render(); });
+  $("f-pay").addEventListener("change", e => { S.f.hasPay = e.target.checked; render(); });
+  $("b-rank").addEventListener("click", () => { $("ranking").hidden = !$("ranking").hidden; });
+  $("b-settings").addEventListener("click", () => { $("settings").hidden = !$("settings").hidden; });
+  $("b-theme").addEventListener("click", () => {
+    const dark = !effectiveDark();
+    S.tracker.settings.dark = dark; applyTheme();
+    if (S.online) post("/api/settings", { changes: { dark } });
+  });
+  buildRanking();
+  $("fu-days").value = settings().followup_days;
+  $("fu-days").addEventListener("change", e => {
+    const v = parseInt(e.target.value, 10);
+    if (v >= 1 && v <= 60) { saveSettingsSoon({ followup_days: v }); render(); }
+  });
+}
+
+function buildRanking() {
+  const st = settings();
+  $("sliders").innerHTML = DATA.categories.map(([k, label]) => {
+    const v = st.weights[k] ?? 1;
+    return `<label>${esc(label)}<input type="range" min="0" max="3" step="0.25" value="${v}" data-cat="${k}"><output>${v}×</output></label>`;
+  }).join("");
+  $("top-count").value = st.top_count;
+  $("per-company").value = st.max_per_company;
+  $("sliders").oninput = e => {
+    if (!e.target.dataset.cat) return;
+    const weights = { ...settings().weights, [e.target.dataset.cat]: Number(e.target.value) };
+    e.target.nextElementSibling.textContent = Number(e.target.value) + "×";
+    saveSettingsSoon({ weights });
+    render();
+  };
+  $("top-count").onchange = e => { const v = parseInt(e.target.value, 10); if (v >= 1 && v <= 50) { saveSettingsSoon({ top_count: v }); render(); } };
+  $("per-company").onchange = e => { const v = parseInt(e.target.value, 10); if (v >= 1 && v <= 10) { saveSettingsSoon({ max_per_company: v }); render(); } };
+  $("b-reset").onclick = () => {
+    const d = DATA.defaults;
+    delete S.tracker.settings.weights;
+    S.tracker.settings.top_count = d.top_count; S.tracker.settings.max_per_company = d.max_per_company;
+    if (S.online) post("/api/settings", { changes: { reset_weights: true, top_count: d.top_count, max_per_company: d.max_per_company } });
+    buildRanking(); render();
+  };
+}
+
+function wireEvents() {
+  const app = $("app");
+  app.addEventListener("change", e => {
+    const el = e.target;
+    if (el.dataset.act === "status") setRole(el.dataset.key, { status: el.value });
+  });
+  app.addEventListener("click", e => {
+    const el = e.target.closest("button[data-act]");
+    if (!el) return;
+    const key = el.dataset.key, act = el.dataset.act;
+    if (act === "note") { S.openNotes.has(key) ? S.openNotes.delete(key) : S.openNotes.add(key); render(); }
+    else if (act === "contacts") openContacts(key);
+    else if (act === "hide") setRole(key, { hidden: true });
+    else if (act === "unhide") setRole(key, { hidden: false });
+    else if (act === "fu-done") setRole(key, { followup_due: null });
+    else if (act === "fu-snooze") setRole(key, { followup_due: addDays(DATA.today, 3) });
+  });
+  const noteTimers = {};
+  app.addEventListener("input", e => {
+    const el = e.target;
+    if (el.dataset.act !== "notetext") return;
+    const key = el.dataset.key;
+    clearTimeout(noteTimers[key]);
+    noteTimers[key] = setTimeout(() => setRole(key, { note: el.value }, false), 700);
+  });
+  app.addEventListener("toggle", e => { if (e.target.id === "hidden-box") S.hiddenOpen = e.target.open; }, true);
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
+  const tb = $("toolbar");
+  const setH = () => document.documentElement.style.setProperty("--toolbar-h", tb.offsetHeight + "px");
+  window.addEventListener("resize", setH); setH();
+}
+
+async function init() {
+  if (!DATA) { $("app").textContent = "No scan data in this file."; return; }
+  DATA.roles.forEach(r => { BY_KEY[r.key] = r; SCAN_KEYS.add(r.key); });
+  $("meta").innerHTML = `Scanned ${esc(DATA.scanned)}. ${esc(DATA.filters)} ${esc(DATA.checked)}`;
+  readHash();
+  if (location.protocol.startsWith("http")) {
+    try {
+      const r = await fetch("/api/state", { cache: "no-store" });
+      if (r.ok) { S.tracker = await r.json(); S.online = true; }
+    } catch (e) { /* server not running */ }
+  }
+  S.tracker.roles = S.tracker.roles || {}; S.tracker.settings = S.tracker.settings || {};
+  if (!S.online) $("banner").innerHTML = `<div class="banner warn">Read-only view. To save statuses, notes, hidden roles and settings,
+    run <code>python3 -I ~/get_a_job/job_scan/scan_jobs.py --serve</code> and use the page it opens.</div>`;
+  applyTheme();
+  buildToolbar();
+  wireEvents();
+  render();
+}
+init();
+</script>
+</body>
+</html>
