@@ -14,6 +14,7 @@ import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -115,9 +116,31 @@ def _restricted_place(where):
                 or any(re.search(r"\b" + re.escape(x) + r"\b", where) for x in METROS | STATE_NAMES))
 
 
+TZ_NAMES = r"(?:eastern|central|mountain|pacific|est|edt|cst|cdt|mst|mdt|pst|pdt|et|ct|mt|pt)"
+TZ_RESTRICT_RE = re.compile(
+    r"\b(?:within|in|based in|located in|reside in|live in|work(?:ing)? in|aligned (?:to|with))\s+(?:the\s+|a\s+)?(?:US\s+)?"
+    r"(" + TZ_NAMES + r"(?:\s*(?:,|/|or|and|&)\s*(?:the\s+)?" + TZ_NAMES + r")*)\s+(?:time\s*zones?|tz)\b([^.]{0,25})", re.I)
+TZ_ONLY_RE = re.compile(r"\b(?:only|required|must)\b", re.I)
+
+
+def timezone_ok(desc):
+    """False if the posting limits candidates to US time zones that exclude Mountain Time (Denver)."""
+    for m in TZ_RESTRICT_RE.finditer(desc or ""):
+        zones = m.group(1).lower()
+        before = desc[max(0, m.start() - 40):m.start()].lower()
+        if not (TZ_ONLY_RE.search(m.group(2)) or re.search(r"\b(?:must|only|required)\b", before)):
+            continue  # just a mention ("we span time zones"), not a restriction
+        if re.search(r"\b(?:mountain|mst|mdt|mt)\b", zones):
+            continue
+        return False
+    return True
+
+
 def description_location_ok(desc):
     if not desc:
         return True
+    if not timezone_ok(desc):
+        return False
     if hybrid_required(desc) or CO_EXCLUDED_RE.search(desc):
         return False
     # e.g. Zapier lists "NAMER" but the description says "Location: Remote Canada"
@@ -351,6 +374,135 @@ def travel_note(desc, threshold=25):
     return f"travel up to {pct}%" if pct >= threshold else ""
 
 
+ON_CALL_RE = re.compile(
+    r"\bon[- ]call\b|\bafter[- ]hours?\b|\boff[- ]hours\b|\boutside (?:of )?(?:normal|regular|standard|core)? ?(?:business|working) hours"
+    r"|\bweekend (?:coverage|support|work|shifts?|availability|hours)|\b(?:nights|evenings) (?:and|&) weekends\b"
+    r"|\bpager rotation\b|\bescalation rotation\b|\b24/7 (?:on[- ]call|rotation|coverage) (?:rotation|schedule)"
+    r"|\bholiday (?:coverage|shifts?|support)\b", re.I)
+ON_CALL_SOFT_RE = re.compile(r"\b(?:occasional(?:ly)?|may|might|some|as needed|when needed|rare(?:ly)?|periodic(?:ally)?|from time to time|infrequent|potential(?:ly)?|possibl[ey]|could|volunteer)\b", re.I)
+
+
+def on_call_level(desc):
+    """'' (none), 'occasional' or 'required' for on-call / off-hours expectations of the employee."""
+    level = ""
+    for m in ON_CALL_RE.finditer(desc or ""):
+        start = max(desc.rfind(".", 0, m.start()), desc.rfind(":", 0, m.start())) + 1
+        end = desc.find(".", m.end())
+        sentence = desc[start:end if end != -1 else len(desc)]
+        if re.search(r"\b(we|our (?:team|support|platform|product)s?) (?:offer|provide)s?\b[^.]{0,40}\b24/7", sentence, re.I):
+            continue  # describes the company's product support, not the employee's hours
+        if re.search(r"\bnot (?:as )?(?:an? )?on[- ]call\b|\bno on[- ]call\b|\bwithout on[- ]call\b", sentence, re.I):
+            continue  # "not as an on-call resource", "no on-call"
+        context = desc[max(0, m.start() - 150):m.end() + 40]  # wider than the sentence: "etc." splits sentences early
+        if not re.match(r"on[- ]call", m.group(0), re.I) and re.search(
+                r"\byour own\b|\bpreferred work[- ]?style\b|\bif you (?:like|prefer|want)\b", context, re.I):
+            continue  # describes the employee's own choice of hours, not a requirement
+        if ON_CALL_SOFT_RE.search(sentence):
+            level = level or "occasional"
+        else:
+            return "required"
+    return level
+
+# ---------------------------------------------------------------- drug tests and government clearances
+# Required -> job is dropped. Only possible ("may include drug screening", "clearance a plus") -> flagged.
+
+DRUG_TEST_RE = re.compile(
+    r"\bdrug(?: and alcohol| & alcohol|/alcohol)? (?:test|screen)\w*|\b(?:urinalysis|toxicology screen\w*)\b"
+    r"|\b(?:pre-?employment|post-offer) (?:drug|substance)\b", re.I)
+CLEARANCE_RE = re.compile(
+    r"\bsecurity clearance\b|\b(?:secret|ts|government|federal|dod|dow|doe|q|active|current|u\.?s\.? government)"
+    r"(?: security)? clearance\b|\bclearance (?:requirement|required|eligib\w*)\b|\bts/sci\b|\btop[- ]secret\b"
+    r"|\bpublic trust (?:position|designation|suitability|clearance|investigation|background|level)\b"
+    r"|\b(?:level of|obtain (?:and maintain )?an?|federal) public trust\b|\bpolygraph\b|\bfull[- ]scope poly\b", re.I)
+GOV_SCREEN_NEG_RE = re.compile(
+    r"\b(?:does not|do not|doesn't|don't|will not|won't|never) (?:require|administer|conduct|perform|test)"
+    r"|\bnot (?:a )?(?:required|requirement|needed)\b|\bno (?:security clearance|clearance|drug test\w*|drug screen\w*)"
+    r"|\bapplicable (?:security )?clearance requirements\b|\bwithout (?:a )?(?:drug|clearance)", re.I)
+GOV_SCREEN_SOFT_RE = re.compile(
+    r"\b(?:a plus|plus\b|preferred|preference|nice[- ]to[- ]haves?|bonus|desired|desirable|ideal(?:ly)?|advantage\w*|helpful"
+    r"|may|might|depending|where (?:required|applicable)|if required|certain positions|some positions)\b", re.I)
+# Section headings: a mention under "Preferred"/"Nice to have" is optional even when the line itself doesn't say so.
+PREFERRED_HEAD_RE = re.compile(r"\b(?:preferred (?:qualifications|experience|skills|requirements)|preferred:|nice[- ]to[- ]haves?|bonus points"
+                               r"|pluses|extra credit|it'?s a plus if|you(?:'ll)? stand out if|ideally you)\b", re.I)
+REQUIRED_HEAD_RE = re.compile(r"\b(?:requirements|required (?:qualifications|skills|experience)|minimum qualifications"
+                              r"|basic qualifications|what you(?:'ll)? need|must[- ]haves?|what we look for|what you bring"
+                              r"|who you are|qualifications)\b", re.I)
+GOV_SCREEN_STRONG_RE = re.compile(r"\b(?:required|requires|require|must|only candidates|mandatory|contingent)\b", re.I)
+
+
+def _screen_level(desc, pattern):
+    """'' (not mentioned), 'mentioned' (but said not to be required), 'maybe' or 'required'."""
+    desc = desc or ""
+    level = ""
+    for m in pattern.finditer(desc):
+        # The sentence around the match, capped at ~100 characters each side: list items often lack periods.
+        start = max(desc.rfind(".", 0, m.start()) + 1, m.start() - 100)
+        end = desc.find(".", m.end())
+        sentence = desc[start:min(end if end != -1 else len(desc), m.end() + 100)]
+        if re.search(r"\bapplicable (?:security )?clearance requirements\b|\blie detector\b", sentence, re.I):
+            continue  # pay-range boilerplate / legal "we don't use lie detector tests" notice
+        if GOV_SCREEN_NEG_RE.search(sentence):
+            level = level or "mentioned"  # "clearance is a plus, but not a requirement"
+            continue
+        if GOV_SCREEN_STRONG_RE.search(re.sub(r"\b(?:if|where) required\b", " ", sentence, flags=re.I)):
+            return "required"  # "must", "mandatory", "offers are contingent on…"
+        before = desc[max(0, m.start() - 1500):m.start()]
+        last_pref = max((x.end() for x in PREFERRED_HEAD_RE.finditer(before)), default=-1)
+        last_req = max((x.end() for x in REQUIRED_HEAD_RE.finditer(before)), default=-1)
+        if GOV_SCREEN_SOFT_RE.search(sentence) or last_pref > last_req:
+            level = "maybe"    # "clearance preferred", "may include drug screening", listed under "Preferred"
+        else:
+            return "required"  # listed plainly as a qualification ("Active Secret clearance")
+    return level
+
+
+def drug_test_level(desc):
+    return _screen_level(desc, DRUG_TEST_RE)
+
+
+def clearance_level(desc):
+    return _screen_level(desc, CLEARANCE_RE)
+
+
+SCREEN_NOTES = {("drug", "maybe"): "may require a drug test — check",
+                ("drug", "mentioned"): "mentions drug testing (says not required)",
+                ("clearance", "maybe"): "government clearance preferred/possible — check",
+                ("clearance", "mentioned"): "mentions government clearance (says not required)"}
+
+
+def screening_notes(desc):
+    """Flags for roles that mention a drug test or clearance without requiring it (required ones are dropped)."""
+    return [SCREEN_NOTES[(kind, lvl)] for kind, lvl in (("drug", drug_test_level(desc)), ("clearance", clearance_level(desc)))
+            if (kind, lvl) in SCREEN_NOTES]
+
+
+def screening_points(desc, cfg=None):
+    """Top-picks penalty for any drug-test or clearance mention. Returns (points, reason or '')."""
+    sc = ((cfg or CFG).get("top_picks") or {}).get("screening") or {}
+    pts, reasons = 0, []
+    for kind, lvl in (("drug test", drug_test_level(desc)), ("clearance", clearance_level(desc))):
+        if lvl in ("maybe", "mentioned"):
+            p = sc.get(f"{lvl}_penalty", -4 if lvl == "maybe" else -2)
+            pts += p
+            reasons.append(f"{'may need' if lvl == 'maybe' else 'mentions'} {kind} ({p:+d})")
+    return pts, "; ".join(reasons)
+
+
+def on_call_note(desc):
+    lvl = on_call_level(desc)
+    return {"required": "on-call / off-hours required", "occasional": "occasional on-call / off-hours"}.get(lvl, "")
+
+
+def on_call_points(desc, cfg=None):
+    c = ((cfg or CFG).get("top_picks") or {}).get("on_call") or {}
+    lvl = on_call_level(desc)
+    if lvl == "required":
+        return c.get("required_penalty", -3), "on-call / off-hours required"
+    if lvl == "occasional":
+        return c.get("occasional_penalty", -2), "occasional on-call / off-hours"
+    return 0, ""
+
+
 def travel_points(desc, pay, cfg=None):
     """Score adjustment for travel: bonus for none/not mentioned, growing penalty with more travel,
     softened (never reversed) by higher pay. Returns (points, reason or '')."""
@@ -455,9 +607,17 @@ def score(job, cfg=None):
     tp, treason = travel_points(d, job.get("pay_max"), cfg)
     pts += tp
     why.append(treason)
+    op, oreason = on_call_points(d, cfg)
+    if op:
+        pts += op
+        why.append(f"{oreason} ({op:+d})")
+    sp, sreason = screening_points(d, cfg)
+    if sp:
+        pts += sp
+        why.append(sreason)
     for f in job.get("flags", []):
-        if f.startswith("travel up to"):
-            continue  # travel is scored above, scaled by amount and pay
+        if f.startswith("travel up to") or "on-call" in f or f in SCREEN_NOTES.values():
+            continue  # travel, on-call and drug-test/clearance mentions are scored above
         pts -= 2 if "individual targets" in f else 1
     if job["source"].split(" ")[0] in ("Greenhouse", "Ashby", "Lever"):
         pts += 1  # direct from the company's own job board
@@ -494,6 +654,19 @@ def plain(s):
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(html.unescape(s or "")))).strip()
 
 # ---------------------------------------------------------------- networking
+
+_T0 = time.time()
+
+
+def progress(msg, done=False):
+    """One live status line in the terminal (overwritten in place); silent when not run in a terminal."""
+    if not sys.stderr.isatty():
+        return
+    el = int(time.time() - _T0)
+    line = f"[{el // 60}:{el % 60:02d}] {msg}"[:shutil.get_terminal_size().columns - 1]
+    sys.stderr.write("\r\033[K" + line + ("\n" if done else ""))
+    sys.stderr.flush()
+
 
 def log(msg):
     with LOG.open("a") as f:
@@ -606,8 +779,10 @@ def src_himalayas(cfg, stats):
     out, discovered = [], set()
     key = himalayas_key(cfg)
     headers = {"Authorization": f"Bearer {key}"} if key else {}
-    for q in cfg["himalayas_queries"]:
+    queries = cfg["himalayas_queries"]
+    for qi, q in enumerate(queries, 1):
         for page in range(1, cfg["himalayas_max_pages_per_query"] + 1):
+            progress(f"Himalayas: search {qi}/{len(queries)} '{q}', page {page} — {len(out):,} postings so far")
             url = "https://himalayas.app/jobs/api/search?" + urllib.parse.urlencode({"q": q, "country": "US", "page": page})
             try:
                 d = get_json(url, headers, fail_on_429=True)
@@ -712,14 +887,15 @@ def probe(slug):
     return best, max(count, 0)
 
 
-def validate(data, slugs):
+def validate(data, slugs, label="Checking company job boards"):
     def one(slug):
         try:
             return slug, probe(slug), None
         except Exception as e:
             return slug, None, str(e)[:80]
     with ThreadPoolExecutor(8) as ex:
-        for slug, res, err in ex.map(one, slugs):
+        for i, (slug, res, err) in enumerate(ex.map(one, slugs), 1):
+            progress(f"{label}: {i}/{len(slugs)}", done=i == len(slugs))
             if err:
                 continue  # network trouble: leave unchecked, try again next time
             data["boards"][slug] = {"ats": res[0], "checked": date.today().isoformat(), "jobs": res[1]}
@@ -768,9 +944,17 @@ def evaluate(job):
     q = quota_status(job["description"])
     if q == "individual":
         return None, []
+    if job["pay_max"] is not None and job["pay_max"] < floor:
+        return None, []
+    for what, lvl in (("drug test", drug_test_level(job["description"])),
+                      ("government clearance", clearance_level(job["description"]))):
+        if lvl == "required":
+            SCREEN_DROPS[what].add(job_key(job["company"], job["title"]))
+            return None, []
     commission = "commission tied to individual targets — check" if INDIVIDUAL_COMMISSION_RE.search(job["description"] or "") else ""
     flags = [f for f in (note, "mentions quota — check" if q == "mention" else "", commission,
-                         travel_note(job["description"])) if f]
+                         travel_note(job["description"]), on_call_note(job["description"])) if f]
+    flags += screening_notes(job["description"])
     if job["pay_max"] is None:
         return "nopay", flags
     return ("match", flags) if job["pay_max"] >= floor else (None, [])
@@ -803,7 +987,9 @@ def render_report(new, current, nopay, stats, picks=(), samsara=(), samsara_new=
            "how many of your experience keywords the posting mentions; Colorado/Denver connection; pay of $130k+ "
            "(very high pay counts against, as it suggests a more senior level); fresh listings (14 days or less) up, "
            "listings over 60 days old down; travel: no travel listed scores best, more travel scores lower "
-           "(higher pay softens the travel penalty); minus points for quota, commission or location caveats; "
+           "(higher pay softens the travel penalty); minus points for on-call or off-hours work (more if required), "
+           "for any mention of a drug test or government clearance (more if it's preferred or possible), "
+           "and for quota, commission or location caveats; "
            "a point for listings from the company's own job board. At most 2 per company.")
     sam_fit = [j for j in samsara if j.get("fits")]
     sam_rest = [j for j in samsara if not j.get("fits")]
@@ -813,7 +999,8 @@ def render_report(new, current, nopay, stats, picks=(), samsara=(), samsara_new=
 th,td{{border-bottom:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}}th{{background:#f3f3f3}}
 h2{{margin-top:28px}}.none{{color:#777}}.meta{{color:#666;font-size:12px}}</style></head><body>
 <h1>Remote Sales/Solutions Engineer roles</h1>
-<p class="meta">Scanned {datetime.now():%Y-%m-%d %H:%M}. Filters: remote and open to Denver, CO; top of pay range ≥ ${CFG['min_pay_top']:,}; no individual quota.
+<p class="meta">Scanned {datetime.now():%Y-%m-%d %H:%M}. Filters: remote and open to Denver, CO; top of pay range ≥ ${CFG['min_pay_top']:,}; no individual quota; no required drug test or government clearance
+({len(SCREEN_DROPS['drug test'])} and {len(SCREEN_DROPS['government clearance'])} roles dropped for those this scan).
 Checked {stats['jobs_seen']:,} postings from {stats['boards_ok']} company job boards plus Himalayas, Remote OK and Remotive.
 Listings marked Himalayas, Remote OK or Remotive come from those sites.</p>
 <h2>⭐ Top picks ({len(picks)})</h2><p class="meta">{how}</p>{rows(list(picks), why=True)}
@@ -854,6 +1041,7 @@ def main():
     boards = [(s, v["ats"]) for s, v in data["boards"].items() if v.get("ats")]
     cache = os.environ.get("JOBSCAN_CACHE")  # developer aid: reuse a previous fetch when re-tuning filters
     if cache and Path(cache).exists():
+        progress(f"Using saved fetch from {cache}", done=True)
         cached = json.loads(Path(cache).read_text())
         return finish(cached["jobs"], cached["hima"], cached["stats"], boards, data, dry, quiet)
 
@@ -864,17 +1052,24 @@ def main():
         except Exception as e:
             return slug, [], str(e)[:100]
     with ThreadPoolExecutor(6) as ex:
-        for slug, js, err in ex.map(fetch, boards):
+        for i, (slug, js, err) in enumerate(ex.map(fetch, boards), 1):
             if err:
                 stats["errors"].append(f"{slug}: {err}")
             else:
                 stats["boards_ok"] += 1
                 jobs.extend(js)
+            progress(f"Company job boards: {i}/{len(boards)} — {len(jobs):,} postings, {len(stats['errors'])} errors",
+                     done=i == len(boards))
 
     hima = src_himalayas(CFG, stats)
+    progress(f"Himalayas: {len(hima):,} postings" + (" (stopped early: rate limit)" if stats.get("himalayas_limited") else ""),
+             done=True)
     jobs.extend(hima)
+    progress("Remote OK…")
     jobs.extend(src_remoteok(stats))
+    progress("Remotive…")
     jobs.extend(src_remotive(stats))
+    progress(f"Remote OK and Remotive done — {len(jobs):,} postings total", done=True)
     stats["jobs_seen"] = len(jobs)
 
     # Discover new company boards from Himalayas companies with relevant titles.
@@ -886,7 +1081,7 @@ def main():
             cand.append(s)
     cand = cand[:CFG["max_discovery_probes"]]
     if cand:
-        validate(data, cand)
+        validate(data, cand, "Looking for job boards of new companies")
         for s in cand:
             v = data["boards"].get(s, {})
             if v.get("ats"):
@@ -928,12 +1123,21 @@ def samsara_roles(jobs):
         t = travel_note(j["description"])
         if t:
             flags.append(t)
+        oc = on_call_note(j["description"])
+        if oc:
+            flags.append(oc)
+        if drug_test_level(j["description"]) == "required":
+            flags.append("requires a drug test")
+        if clearance_level(j["description"]) == "required":
+            flags.append("requires a government clearance")
+        flags += screening_notes(j["description"])
         key = job_key(j["company"], j["title"])
         out[key] = {**j, "flags": flags, "key": key}
     return sorted(out.values(), key=lambda j: -(j["pay_max"] or 0))
 
 
 def finish(jobs, hima, stats, boards, data, dry, quiet):
+    progress(f"Filtering and ranking {len(jobs):,} postings…")
     # Filter and dedupe (prefer direct job-board listings over aggregators).
     best = {}
     for j in jobs:
@@ -983,7 +1187,10 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
         new = [j for j in new if j["source"] != "Himalayas"]
 
     summary = (f"{len(jobs)} postings, {stats['boards_ok']}/{len(boards)} boards OK, {len(hima)} from Himalayas; "
-               f"{len(matches)} matches ({len(new)} new), {len(nopay)} pay-not-listed, {len(stats['errors'])} errors")
+               f"{len(matches)} matches ({len(new)} new), {len(nopay)} pay-not-listed, {len(stats['errors'])} errors; "
+               f"dropped {len(SCREEN_DROPS['drug test'])} for drug tests, "
+               f"{len(SCREEN_DROPS['government clearance'])} for government clearances")
+    progress("Done.", done=True)
     if dry:
         print(summary)
         print("== TOP PICKS ==")
@@ -1016,6 +1223,8 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
     if "--open" in sys.argv:
         subprocess.run(["xdg-open", str(REPORT)], check=False)
     log(summary)
+    print(summary)
+    print(f"Top picks: {len(picks)}, Samsara roles: {len(samsara)} ({len(samsara_new)} new). Report: {REPORT}")
     for j in new:
         log(f"NEW ${j['pay_max']:,.0f} | {j['title']} | {j['company']} | {j['url']}")
 
@@ -1040,6 +1249,7 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
 
 
 CFG = {"min_pay_top": 100000}
+SCREEN_DROPS = {"drug test": set(), "government clearance": set()}  # job keys dropped for these, for the summary
 
 if __name__ == "__main__":
     sys.exit(main())

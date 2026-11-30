@@ -261,11 +261,83 @@ class DatesAndScoring(unittest.TestCase):
                         "except the San Francisco Bay Metro Area, NYC Metro Area, and Washington, D.C. Metro Area."))
         self.assertFalse(sj.description_location_ok("This position is not remote; it is a hybrid position based in Austin."))
 
+    def test_on_call(self):
+        ping = ("Occasional availability during off-hours to act as a liaison or escalation point of contact. "
+                "On-call may be a requirement for this position.")
+        samsara = "may need to be online for some after-hour or weekend coverage depending on the customers' needs."
+        self.assertEqual(sj.on_call_level(ping), "occasional")
+        self.assertEqual(sj.on_call_level(samsara), "occasional")
+        self.assertEqual(sj.on_call_level("You will participate in the on-call rotation."), "required")
+        self.assertEqual(sj.on_call_level("We provide 24/7 support to our customers."), "")
+        self.assertEqual(sj.on_call_level("Experience with PagerDuty and Datadog."), "")
+        self.assertEqual(sj.on_call_level("Remote role, standard business hours."), "")
+        cfg = {"top_picks": {}}
+        self.assertEqual(sj.on_call_points(ping, cfg)[0], -2)
+        self.assertEqual(sj.on_call_points("Join the on-call rotation.", cfg)[0], -3)
+        self.assertEqual(sj.on_call_points("Remote role.", cfg)[0], 0)
+        self.assertEqual(sj.on_call_note("Join the on-call rotation."), "on-call / off-hours required")
+
+    def test_on_call_edge_cases(self):
+        self.assertEqual(sj.on_call_level("There will also be the potential need to volunteer for holiday coverage on a stipend basis."), "occasional")
+        self.assertEqual(sj.on_call_level("You work as one team with your Account Executives, not as an on-call technical resource."), "")
+        self.assertEqual(sj.on_call_level("Flex to customer needs or your own preferred work-style (doing research, building things, etc. off hours)."), "")
+        self.assertEqual(sj.on_call_level("Work in your own time zone. You will join the on-call rotation."), "required")
+
+    def test_timezone_restrictions(self):
+        self.assertFalse(sj.description_location_ok("** Open to remote within the Central Time Zone only**"))
+        self.assertFalse(sj.description_location_ok("Candidates must be based in the Eastern time zone."))
+        self.assertTrue(sj.description_location_ok("Must be based in MST or PST time zone"))
+        self.assertTrue(sj.description_location_ok("Our team spans multiple time zones across 12 countries."))
+        self.assertTrue(sj.description_location_ok("Work in your own time zone; we align key meetings across a shared window."))
+
     def test_top_picks_limits_per_company(self):
         jobs = [dict(self.base(company="A", title=f"TAM {i}"), score=10 - i) for i in range(4)]
         jobs += [dict(self.base(company="B"), score=1)]
         picks = sj.top_picks(jobs, {"top_picks": {"count": 3, "max_per_company": 2}})
         self.assertEqual([p["company"] for p in picks], ["A", "A", "B"])
+
+
+class DrugTestAndClearance(unittest.TestCase):
+    """Required -> dropped; preferred/possible -> flagged (-4 in Top picks); mentioned as not required -> -2."""
+    def test_required(self):
+        for d in ["All employment is contingent upon the successful clearance of a background check and drug test.",
+                  "Security Clearance: This position requires an active U.S. Secret Security Clearance.",
+                  "Must be able to obtain and maintain a federal Public Trust designation.",
+                  "Qualifications: 5+ years in presales. Active Secret clearance. Expected travel: 20%.",
+                  "Secret Clearance is preferred, or the ability to obtain Secret Clearance required.",
+                  "Location: Ottawa Security Clearance: Active Top Secret clearance is mandatory for this role What You'll Do May…"]:
+            self.assertEqual("required", max(sj.drug_test_level(d), sj.clearance_level(d)), d)
+
+    def test_maybe(self):
+        self.assertEqual("maybe", sj.drug_test_level(
+            "a background screen, which may include checks for criminal records and/or drug screening, depending on the position"))
+        for d in ["Government security requirements may be needed; active security clearance a plus.",
+                  "Nice To Haves Active security clearance or the ability to obtain and maintain one.",
+                  "Must be a U.S. citizen and be able to obtain a security clearance if required by federal clients.",
+                  "Preferred Experience at an OT company. " + "Certifications such as CISSP. " * 20
+                  + "Eligibility for or experience working in environments requiring U.S. security clearance"]:
+            self.assertEqual("maybe", sj.clearance_level(d), d)
+
+    def test_mentioned_or_ignored(self):
+        self.assertEqual("mentioned", sj.clearance_level("TS/SCI security clearance is a plus, but not a requirement."))
+        for d in ["Fertility drug coverage (up to $4,000 lifetime)", "We maintain a drug-free workplace.",
+                  "Everbridge does not require or administer lie detector (polygraph) tests as a condition of employment",
+                  "Pay depends on work location, applicable security clearance requirements, market conditions",
+                  "Elsevier Drug Information sits inside clinical workflows."]:
+            self.assertEqual("", sj.drug_test_level(d) + sj.clearance_level(d), d)
+
+    def test_evaluate_drops_and_scores(self):
+        base = dict(company="Acme", title="Technical Account Manager", location="Remote - US", remote=True,
+                    pay_max=150000, url="", source="Greenhouse (acme)", posted=None)
+        req = dict(base, description="Fully remote in the US. Offers are contingent on passing a drug screen.")
+        self.assertIsNone(sj.evaluate(req)[0])
+        soft = dict(base, description="Fully remote in the US. Active security clearance a plus.")
+        bucket, flags = sj.evaluate(soft)
+        self.assertEqual("match", bucket)
+        plain = dict(base, description="Fully remote in the US.")
+        s_soft = sj.score(dict(soft, flags=flags))[0]
+        s_plain = sj.score(dict(plain, flags=sj.evaluate(plain)[1]))[0]
+        self.assertEqual(s_plain - 4, s_soft)
 
 
 class SamsaraSection(unittest.TestCase):

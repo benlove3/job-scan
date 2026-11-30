@@ -15,6 +15,7 @@ Built with [Claude Code](https://claude.com/claude-code). Python standard librar
    - **Location:** fully remote and open to a given state (Colorado here). Checks state lists, region names in titles, and "must reside in…" wording in descriptions.
    - **Pay:** top of the stated range at or above a floor (handles hourly rates and `$150K`-style amounts).
    - **Quota:** drops roles with an individual sales quota; flags team quotas and commission tied to individual targets.
+   - **Drug tests and clearances:** drops roles that require a drug test or a government security clearance (including Public Trust); roles that only prefer or mention one are kept but flagged and ranked lower.
    - **Himalayas-specific:** stricter title rules, a higher pay floor, and an experience-keyword match.
 3. Removes duplicates across sources, writes `report.html`, and pops up a notification for new matches.
 
@@ -29,6 +30,8 @@ python3 -I scan_jobs.py --validate   # check which seed companies have job board
 python3 -I scan_jobs.py --dry-run    # fetch + filter, print results only
 python3 -I scan_jobs.py --open       # real run: writes report.html and opens it
 ```
+
+When run in a terminal, a status line shows which step is running (job boards, Himalayas search and page, other sources, filtering) with counts and elapsed time.
 
 Settings (pay floors, title rules, keywords, Himalayas queries, top-picks count) are in `config.json`.
 

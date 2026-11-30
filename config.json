@@ -88,6 +88,14 @@
      2
     ]
    ]
+  },
+  "on_call": {
+   "required_penalty": -3,
+   "occasional_penalty": -2
+  },
+  "screening": {
+   "maybe_penalty": -4,
+   "mentioned_penalty": -2
   }
  }
 }
