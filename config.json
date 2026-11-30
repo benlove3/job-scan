@@ -1,0 +1,93 @@
+{
+ "min_pay_top": 100000,
+ "skip_levels": [
+  "principal",
+  "staff",
+  "sr staff",
+  "distinguished",
+  "fellow",
+  "lead"
+ ],
+ "himalayas_queries": [
+  "sales engineer",
+  "solutions engineer",
+  "solutions architect",
+  "solutions consultant",
+  "technical account manager",
+  "presales",
+  "customer engineer",
+  "implementation engineer",
+  "integration engineer",
+  "partner engineer",
+  "field engineer"
+ ],
+ "himalayas_max_pages_per_query": 40,
+ "himalayas_delay_seconds": 1.2,
+ "max_discovery_probes": 40,
+ "himalayas_filter": {
+  "min_pay_top": 130000,
+  "title_allow": "technical account manager|customer success engineer|\\b(sales|solutions?|pre-?sales|customer|implementation|integration|partner) engineer|\\b(solutions?|implementation|technical) consultant|solutions integration engineer",
+  "title_block": "architect|field sales|\\b(salesforce|sap|oracle|workday|servicenow|appian|hubspot|dynamics|netsuite|epic|cerner|mulesoft|snowflake|databricks|gpu|kubernetes|data center|network|fiber|rf|hvac|electrical|mechanical|investment|wealth|insurance|tax|payroll|clinical|construction|aws|azure|gcp|energy|mgr|cleared|clearance)\\b",
+  "min_keyword_hits": 4,
+  "core_keywords": [
+   "api",
+   "troubleshoot",
+   "support",
+   "integration",
+   "python",
+   "apple",
+   "hardware"
+  ],
+  "experience_keywords": {
+   "saas": "\\bsaas\\b",
+   "cloud": "\\bcloud\\b",
+   "api": "\\bapis?\\b|\\brest\\b",
+   "troubleshoot": "troubleshoot",
+   "support": "technical support|customer support|support team|escalat",
+   "integration": "integrat",
+   "python": "\\bpython\\b|scripting",
+   "apple": "\\b(macos|ios|apple|mdm|jamf)\\b",
+   "hardware": "\\bhardware\\b|\\biot\\b|\\bdevices?\\b",
+   "demo": "\\bdemo(s|nstrat)",
+   "onboard": "onboard|implementation|deploy",
+   "customer": "customer success|technical account",
+   "data": "\\bsql\\b|dashboard|analytics"
+  }
+ },
+ "top_picks": {
+  "count": 8,
+  "max_per_company": 2,
+  "likely_too_senior_pay": 280000,
+  "travel": {
+   "no_travel_bonus": 2,
+   "penalties": [
+    [
+     10,
+     -1
+    ],
+    [
+     25,
+     -2
+    ],
+    [
+     50,
+     -4
+    ],
+    [
+     100,
+     -6
+    ]
+   ],
+   "pay_offsets": [
+    [
+     160000,
+     1
+    ],
+    [
+     200000,
+     2
+    ]
+   ]
+  }
+ }
+}

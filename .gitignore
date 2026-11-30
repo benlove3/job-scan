@@ -1,0 +1,14 @@
+# Secrets: never commit
+secrets.json
+.env
+
+# Personal job-hunt output and state (also: job-site terms forbid republishing listings)
+report.html
+scan.log
+seen.json
+companies.json
+*.cache.json
+
+# Python
+__pycache__/
+*.pyc

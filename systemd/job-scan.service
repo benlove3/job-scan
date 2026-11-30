@@ -1,0 +1,9 @@
+[Unit]
+Description=Scan job boards for remote, Denver-eligible Sales/Solutions Engineer roles ($100k+, no individual quota)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /home/fresh/get_a_job/job_scan/scan_jobs.py
+TimeoutStartSec=90min
+Nice=10

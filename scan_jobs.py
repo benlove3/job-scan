@@ -1,0 +1,1045 @@
+#!/usr/bin/env python3
+"""Scan for remote Sales/Solutions Engineer and TAM-type roles open to someone in Denver,
+paying $100k+ (top of range) with no individual sales quota. Run it manually whenever you like.
+
+Sources: Himalayas search API, company job boards on Greenhouse/Ashby/Lever, RemoteOK, Remotive.
+Standard library only. Run:  python3 -I scan_jobs.py [--open] [--dry-run] [--no-notify] [--validate]
+
+  --open       open report.html in the browser when the scan finishes
+  --dry-run    fetch and filter, print results; don't notify or update seen.json/report
+  --no-notify  normal run without the desktop popup
+  --validate   re-check every company in companies.json against all three job board systems
+"""
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, date, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CONFIG = HERE / "config.json"
+SECRETS = HERE / "secrets.json"          # not in git: {"himalayas_api_key": "..."}
+SEED = HERE / "companies_seed.json"      # in git: starting list of company board names
+COMPANIES = HERE / "companies.json"      # not in git: seed + validated/discovered boards (changes every run)
+SEEN = HERE / "seen.json"
+LOG = HERE / "scan.log"
+REPORT = HERE / "report.html"
+UA = {"User-Agent": "personal-job-scan/1.0"}
+
+# ---------------------------------------------------------------- filters (pure functions)
+
+TITLE_RE = re.compile(
+    r"\b(sales|solutions?|customer|implementation|partner|pre-?sales|technical|field sales)"
+    r"\s+(engineer|architect|consultant)s?\b"
+    r"|\bsolutions? integration engineer|\bsales field engineer"
+    r"|technical account manager|customer success engineer|sales engineering\b(?!\s+manager)", re.I)
+SKIP_TITLE_RE = re.compile(
+    r"\b(director|head of|vp|svp|vice president|chief|intern|internship|account executive|sdr|bdr|recruiter"
+    r"|sales representative|apprentice|leader|forward[- ]deployed|mechanical|electrical design|software engineer)\b", re.I)
+MANAGER_RE = re.compile(r"\bmanager\b", re.I)
+# Title words that tie a "remote" role to a region that doesn't include Colorado.
+REGION_EXCLUDE_RE = re.compile(
+    r"\b(east(ern)?|north ?east|south ?east|mid-?atlantic|new england|mid-?west|great lakes|tola|pacific northwest|pnw|pac ?nw"
+    r"|southern california|socal|norcal|northern california|gulf|tri-?state|carolinas|florida|texas"
+    r"|west coast|east coast)\b", re.I)
+
+
+def title_ok(title, skip_levels=()):
+    if not TITLE_RE.search(title) or SKIP_TITLE_RE.search(title):
+        return False
+    if skip_levels and re.search(r"\b(" + "|".join(map(re.escape, skip_levels)) + r")\b", title, re.I):
+        return False
+    # "Technical Account Manager" is an IC role; any other "manager" is people management.
+    return not MANAGER_RE.search(re.sub(r"technical account manager", "", title, flags=re.I))
+
+
+def title_location_ok(title):
+    """Titles like 'Sales Engineer - Seattle', '(SF/NYC, Hybrid)', '- APAC', '- East' aren't Denver-remote."""
+    if HYBRID_ONSITE_RE.search(title) or REGION_EXCLUDE_RE.search(title):
+        return False
+    if NON_US_RE.search(title):
+        return False
+    low = title.lower()
+    if COLORADO_RE.search(low):
+        return True
+    places = re.findall(r"[-–—,(]\s*([^-–—,()]+)", title)
+    for p in places:
+        for tok in location_tokens(p):
+            if classify_token(tok) == "other_us":
+                return False
+    for m in METROS | STATE_NAMES | {"sf", "nyc", "la"}:
+        if re.search(r"\b" + re.escape(m) + r"\b", low):
+            return False
+    return True
+
+
+HYBRID_DESC_RE = re.compile(
+    r"\bhybrid (role|position|schedule|work|model|arrangement)|\b\d\s*(days?|x) (a|per|each) week (in|at|from) (the|our|an?)\s*(office|hq)"
+    r"|\bin[- ]office \d|\bthis (role|position) is (based )?(in|on)[- ]site\b|\bnot (a )?remote\b|\bnot eligible for remote", re.I)
+def hybrid_required(desc):
+    """True if the posting says *this* role is hybrid/onsite. Ignores company boilerplate such as
+    "whether they are working on-site, in a hybrid model, or fully remotely"."""
+    for m in HYBRID_DESC_RE.finditer(desc or ""):
+        start = max(desc.rfind(".", 0, m.start()), desc.rfind("!", 0, m.start())) + 1
+        end = desc.find(".", m.end())
+        sentence = desc[start:end if end != -1 else len(desc)].lower()
+        if "remote" in sentence and not re.search(r"\bnot (a )?remote|\bnot eligible for remote", sentence):
+            continue  # mentions remote work as an option in the same breath: boilerplate, not a requirement
+        return True
+    return False
+
+
+RESIDE_RE = re.compile(r"\b(must|should|required to|need to) (live|reside|be (?:located|based)) (in|within|near|in or near) ([^.;]{0,90})", re.I)
+# Softer phrasings, e.g. Jamf: "available to individuals residing in the Midwest Territory areas",
+# "only able to consider applicants who are currently based in the Midwest".
+RESIDE2_RE = re.compile(r"\b(?:individuals|candidates|applicants|people|those)\b[^.;]{0,40}?\b(?:residing|currently (?:based|located|residing)|who (?:live|reside|are based|are located))"
+                        r" (?:in|within) (?:the )?([^.;]{0,80})", re.I)
+
+
+def _restricted_place(where):
+    """True if a 'must live in X' phrase names somewhere that excludes Colorado."""
+    where = where.lower()
+    # "the US except the SF Bay Area, NYC..." lists *excluded* places; only the part before "except" is the allowed area.
+    where = re.split(r"\b(?:except|excluding|other than|outside of)\b", where)[0]
+    if COLORADO_RE.search(where) or re.search(r"\b(united states|the us|us|the u\.s|usa|u\.s\.|continental|contiguous|lower 48|one of the following|any of)\b", where):
+        return False
+    return bool(REGION_EXCLUDE_RE.search(where) or re.search(r"\b(commut|driving distance|miles of)\b", where)
+                or any(re.search(r"\b" + re.escape(x) + r"\b", where) for x in METROS | STATE_NAMES))
+
+
+def description_location_ok(desc):
+    if not desc:
+        return True
+    if hybrid_required(desc) or CO_EXCLUDED_RE.search(desc):
+        return False
+    # e.g. Zapier lists "NAMER" but the description says "Location: Remote Canada"
+    m = re.search(r"\blocation:\s*remote\s*[-,(]?\s*([A-Za-z .]{2,40})", desc, re.I)
+    if m and NON_US_RE.search(m.group(1)) and not US_IN_LOC_RE.search(m.group(1)):
+        return False
+    for m in RESIDE_RE.finditer(desc):
+        if _restricted_place(m.group(4)):
+            return False
+    for m in RESIDE2_RE.finditer(desc):
+        if _restricted_place(m.group(1)):
+            return False
+    return True
+
+
+INDIVIDUAL_COMMISSION_RE = re.compile(
+    r"commission[^.]{0,160}\bindividual (?:performance|targets?|results|attainment)"
+    r"|\bindividual (?:sales )?targets?\b", re.I)
+
+
+US_STATES = {
+    "AL": "alabama", "AK": "alaska", "AZ": "arizona", "AR": "arkansas", "CA": "california", "CO": "colorado",
+    "CT": "connecticut", "DE": "delaware", "FL": "florida", "GA": "georgia", "HI": "hawaii", "ID": "idaho",
+    "IL": "illinois", "IN": "indiana", "IA": "iowa", "KS": "kansas", "KY": "kentucky", "LA": "louisiana",
+    "ME": "maine", "MD": "maryland", "MA": "massachusetts", "MI": "michigan", "MN": "minnesota",
+    "MS": "mississippi", "MO": "missouri", "MT": "montana", "NE": "nebraska", "NV": "nevada",
+    "NH": "new hampshire", "NJ": "new jersey", "NM": "new mexico", "NY": "new york", "NC": "north carolina",
+    "ND": "north dakota", "OH": "ohio", "OK": "oklahoma", "OR": "oregon", "PA": "pennsylvania",
+    "RI": "rhode island", "SC": "south carolina", "SD": "south dakota", "TN": "tennessee", "TX": "texas",
+    "UT": "utah", "VT": "vermont", "VA": "virginia", "WA": "washington", "WV": "west virginia",
+    "WI": "wisconsin", "WY": "wyoming", "DC": "district of columbia"}
+STATE_NAMES = set(US_STATES.values())
+METROS = {"seattle", "chicago", "dallas", "houston", "austin", "boston", "san francisco", "bay area", "nyc",
+          "new york city", "los angeles", "san diego", "atlanta", "miami", "phoenix", "portland", "philadelphia",
+          "san jose", "san mateo", "palo alto", "mountain view", "washington dc", "detroit", "minneapolis",
+          "nashville", "raleigh", "charlotte", "salt lake city", "las vegas", "pittsburgh", "st. louis",
+          "kansas city", "columbus", "cincinnati", "cleveland", "tampa", "orlando", "sunnyvale", "oakland",
+          "brooklyn", "irvine", "sacramento", "baltimore", "indianapolis", "milwaukee", "omaha"}
+COLORADO_RE = re.compile(r"\b(colorado|denver|boulder|aurora|lakewood|englewood|centennial|golden|broomfield"
+                         r"|littleton|westminster|arvada|front range)\b", re.I)
+NATIONAL_RE = re.compile(r"\b(us|usa|u\.s\.a?\.?|united states|north america|namer|amer|americas|anywhere"
+                         r"|worldwide|global|nationwide)\b", re.I)
+NON_US_RE = re.compile(
+    r"\b(uk|united kingdom|england|london|emea|europe|apac|asia|latam|canada|toronto|vancouver|montreal|mexico"
+    r"|brazil|india|bangalore|bengaluru|germany|berlin|munich|france|paris|spain|madrid|italy|netherlands"
+    r"|amsterdam|ireland|dublin|poland|portugal|lisbon|sweden|denmark|norway|finland|switzerland|austria"
+    r"|belgium|israel|tel aviv|uae|dubai|saudi|singapore|japan|tokyo|korea|seoul|china|hong kong|taiwan"
+    r"|australia|sydney|melbourne|new zealand|philippines|manila|vietnam|indonesia|malaysia|thailand"
+    r"|pakistan|islamabad|lahore|colombia|bogota|argentina|buenos aires|chile|peru|costa rica|south africa"
+    r"|nigeria|kenya|egypt|turkey|romania|ukraine|czech|hungary|greece|dach|nordics|benelux|anz)\b", re.I)
+US_IN_LOC_RE = re.compile(r"\b(us|usa|united states|u\.s\.)\b", re.I)
+REMOTE_RE = re.compile(r"\b(remote|anywhere|distributed|work from home|wfh)\b", re.I)
+HYBRID_ONSITE_RE = re.compile(r"\b(hybrid|on-?site|in[- ]office)\b", re.I)
+CO_EXCLUDED_RE = re.compile(
+    r"(exclud\w*|except(?:ing)?|not (?:open|available|eligible|able to hire)\w*|cannot (?:hire|employ)|unable to"
+    r" (?:hire|employ)|outside of)[^.]{0,160}\b(colorado|denver)\b", re.I)
+
+
+def location_tokens(loc):
+    """Split a location string into place tokens, dropping 'Remote' prefixes."""
+    parts = re.split(r"[;|•/\n]|\s+-\s+|,\s*|\bor\b|\band\b", loc or "")
+    out = []
+    for p in parts:
+        p = re.sub(r"\b(remote|hybrid|in[- ]office|on-?site|select locations|locations?)\b[:\s-]*", " ", p, flags=re.I)
+        p = re.sub(r"[()]", " ", p).strip(" .:-")
+        if p:
+            out.append(p)
+    return out
+
+
+def classify_token(tok):
+    t = tok.strip().lower()
+    if COLORADO_RE.search(t) or t.upper() == "CO":
+        return "colorado"
+    if NON_US_RE.search(t) and not US_IN_LOC_RE.search(t):
+        return "foreign"
+    if NATIONAL_RE.fullmatch(t) or NATIONAL_RE.fullmatch(t.replace(".", "")):
+        return "national"
+    if tok.strip().upper() in US_STATES or t in STATE_NAMES or t in METROS:
+        return "other_us"
+    if re.fullmatch(r".*\b[A-Z]{2}\b.*", tok.strip()) and any(w.upper() in US_STATES for w in re.findall(r"\b[A-Z]{2}\b", tok)):
+        return "other_us"  # e.g. "San Mateo, CA"
+    if NATIONAL_RE.search(t):
+        return "national"
+    return "other"
+
+
+def location_ok(loc, remote_flag=None, description=""):
+    """Return (ok, note). remote_flag: True/False if the source states it, else None (infer from text)."""
+    text = loc or ""
+    if remote_flag is False:
+        return False, ""
+    if remote_flag is None:
+        if not REMOTE_RE.search(text):
+            return False, ""
+        # "Remote" alongside hybrid/onsite wording for the same posting: treat as not fully remote
+        if HYBRID_ONSITE_RE.search(text) and not re.search(r"remote\s*[-,:]?\s*(us|usa|united states)", text, re.I):
+            return False, ""
+    if description and CO_EXCLUDED_RE.search(description):
+        return False, ""
+    # Judge each listed location (";"-separated) on its own. In "California, USA, Remote" the "USA" only
+    # names the country of the state, so the entry is California-only; an entry counts as US-wide only
+    # when it contains no specific state/metro.
+    entries = [e for e in re.split(r"[;|•\n]", text) if e.strip()]
+    if not entries:
+        return True, ""
+    verdicts = []
+    for e in entries:
+        kinds = [classify_token(t) for t in location_tokens(e)]
+        if not kinds:
+            verdicts.append("national")  # bare "Remote"
+        elif "colorado" in kinds:
+            verdicts.append("colorado")
+        elif "other_us" in kinds:
+            verdicts.append("other_us")
+        elif "national" in kinds:
+            verdicts.append("national")
+        elif "foreign" in kinds:
+            verdicts.append("foreign")
+        else:
+            verdicts.append("other")
+    if "colorado" in verdicts:
+        return True, ""
+    if "national" in verdicts:
+        if "other_us" in verdicts:
+            return True, "lists specific locations — confirm Colorado is OK"
+        return True, ""
+    if "other_us" in verdicts or "foreign" in verdicts:
+        return False, ""  # restricted to specific states/metros without Colorado, or non-US
+    return True, "unclear location — confirm"
+
+
+def himalayas_location_ok(restrictions, description=""):
+    if description and CO_EXCLUDED_RE.search(description):
+        return False, ""
+    if not restrictions:
+        return True, ""
+    names = [r.lower() for r in restrictions]
+    return ("united states" in names or "usa" in names), ""
+
+
+MONEY_RE = re.compile(r"\$\s?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*([kKmMbB](?![a-z]))?")
+HOURLY_CTX = re.compile(r"(/\s*h(ou)?r|per hour|an hour|hourly)", re.I)
+BIG_CTX = re.compile(r"^\s*(million|billion|m\b|bn\b|b\b)", re.I)
+
+
+def pay_from_text(text):
+    """Return max annual USD figure found in text, or None."""
+    best = None
+    for m in MONEY_RE.finditer(text or ""):
+        num, suf = m.group(1), (m.group(2) or "").lower()
+        if suf in ("m", "b"):
+            continue
+        tail = text[m.end():m.end() + 25]
+        if BIG_CTX.match(tail):
+            continue
+        v = float(num.replace(",", ""))
+        if suf == "k":
+            v *= 1000
+        if 15 <= v <= 400 and HOURLY_CTX.search(text[m.end():m.end() + 40]):
+            v *= 2080
+        if 20000 <= v <= 1500000:
+            best = v if best is None else max(best, v)
+    return best
+
+
+def annualize(value, period):
+    if value is None:
+        return None
+    p = (period or "").lower()
+    if "hour" in p:
+        return value * 2080
+    if "month" in p:
+        return value * 12
+    if "week" in p:
+        return value * 52
+    return value
+
+
+INDIVIDUAL_QUOTA_RE = re.compile(
+    r"\b(carr(?:y|ies|ying)|retir\w*|attain\w*|achiev\w*|meet\w*|exceed\w*|hit\w*|own\w*)\s+"
+    r"(?:(?:an?|your|their|the|his|her|individual|personal|assigned|own|annual|quarterly)\s+)*(?:sales\s+|revenue\s+)?quotas?\b"
+    r"|\bquota[- ]carrying\b|\b(?:individual|personal)\s+(?:sales\s+|revenue\s+)?quotas?\b", re.I)
+QUOTA_RE = re.compile(r"\bquotas?\b", re.I)
+
+
+def quota_status(text):
+    """'individual' -> drop, 'mention' -> keep but flag, '' -> no quota wording."""
+    for m in INDIVIDUAL_QUOTA_RE.finditer(text or ""):
+        window = text[max(0, m.start() - 40):m.end()].lower()
+        if "team" not in window:
+            return "individual"
+    return "mention" if QUOTA_RE.search(text or "") else ""
+
+
+TRAVEL_RE = re.compile(r"travel[^.]{0,60}?(\d{2})\s*(?:%|percent)(?:\s*(?:-|to|–)\s*(\d{2})\s*%)?"
+                       r"|(\d{2})\s*(?:%|percent)(?:\s*(?:-|to|–)\s*(\d{2})\s*%)?[^.]{0,30}?travel", re.I)
+
+
+NO_TRAVEL_RE = re.compile(r"\bno travel\b|\btravel (?:is )?not (?:required|expected)|\bwithout (?:any )?travel|\b0\s*% travel", re.I)
+LIGHT_TRAVEL_RE = re.compile(r"\b(?:minimal|occasional|occasionally|limited|infrequent|rare|light|some|periodic|sporadic)\s+(?:\w+\s+)?travel"
+                             r"|\btravel (?:is )?(?:minimal|occasional|rare|infrequent|limited)|\btravel occasionally", re.I)
+HEAVY_TRAVEL_RE = re.compile(r"\b(?:extensive|frequent|significant|heavy|regular|substantial)\s+(?:\w+\s+)?travel", re.I)
+GENERIC_TRAVEL_RE = re.compile(r"\b(?:travel (?:is |will be |may be )?(?:required|expected|necessary)|willing(?:ness)? to travel|ability to travel"
+                               r"|travel to customer|on-?site customer visits)\b", re.I)
+
+
+def travel_percent(desc):
+    """Best estimate of how much travel a posting expects, as a percent. 0 = none stated or not mentioned."""
+    desc = desc or ""
+    top = 0
+    for m in TRAVEL_RE.finditer(desc):
+        nums = [int(x) for x in m.groups() if x]
+        top = max([top] + [n for n in nums if n <= 100])
+    if top:
+        return top
+    if NO_TRAVEL_RE.search(desc):
+        return 0
+    if HEAVY_TRAVEL_RE.search(desc):
+        return 50
+    if LIGHT_TRAVEL_RE.search(desc):
+        return 10
+    if GENERIC_TRAVEL_RE.search(desc):
+        return 25
+    return 0  # not mentioned: treated the same as "no travel"
+
+
+def travel_note(desc, threshold=25):
+    """Note travel of `threshold`% or more in the Notes column."""
+    pct = travel_percent(desc)
+    return f"travel up to {pct}%" if pct >= threshold else ""
+
+
+def travel_points(desc, pay, cfg=None):
+    """Score adjustment for travel: bonus for none/not mentioned, growing penalty with more travel,
+    softened (never reversed) by higher pay. Returns (points, reason or '')."""
+    t = ((cfg or CFG).get("top_picks") or {}).get("travel") or {}
+    pct = travel_percent(desc)
+    if pct == 0:
+        return t.get("no_travel_bonus", 2), "no travel listed"
+    penalty = 0
+    for limit, pts in t.get("penalties", [[10, -1], [25, -2], [50, -4], [100, -6]]):
+        if pct <= limit:
+            penalty = pts
+            break
+    offset = 0
+    for floor, pts in t.get("pay_offsets", [[160000, 1], [200000, 2]]):
+        if (pay or 0) >= floor:
+            offset = pts
+    net = min(0, penalty + offset)
+    reason = f"travel ~{pct}% ({net:+d}" + (", softened by pay)" if offset and net > penalty else ")")
+    return net, reason
+
+
+def to_date(v):
+    """Normalize a source's posting timestamp (ISO string, epoch seconds or epoch ms) to 'YYYY-MM-DD'."""
+    if v in (None, ""):
+        return None
+    try:
+        if isinstance(v, (int, float)) or (isinstance(v, str) and v.isdigit()):
+            n = float(v)
+            return datetime.fromtimestamp(n / 1000 if n > 1e11 else n, timezone.utc).date().isoformat()
+        return str(v)[:10] if re.match(r"\d{4}-\d{2}-\d{2}", str(v)) else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def age_days(job, today=None):
+    """Days since posted (or since first seen by this scan), or None."""
+    d = job.get("posted") or job.get("first_seen")
+    if not d:
+        return None
+    try:
+        return max(0, ((today or date.today()) - date.fromisoformat(d)).days)
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------- top-picks scoring
+# Encodes how standouts were chosen by hand: closeness to the user's experience (TAM/customer-facing over
+# pure pre-sales), overlap with specialties (Apple devices, identity, education, IoT/hardware, support),
+# Colorado connection, realistic pay, freshness, and no quota/location/travel caveats.
+
+ROLE_TIERS = [
+    (re.compile(r"technical account manager|customer success engineer|implementation (engineer|consultant|specialist)"
+                r"|onboarding|support engineer|solutions integration engineer", re.I), 3, "customer-facing technical role"),
+    (re.compile(r"(sales|solutions?|pre-?sales|customer|partner) engineer|solutions? consultant", re.I), 1, "sales/solutions engineering role"),
+]
+SPECIALTIES = {
+    "Apple devices": r"\b(macos|ios|ipados|iphone|ipad|mac fleet|mdm|mobile device management|jamf|apple school manager|apple business manager|managed apple)\b",
+    "identity": r"\b(sso|single sign-on|iam|identity (?:and|&) access|identity management|identity provider|idp|saml|oauth|openid|authentication|managed apple ids?)\b",
+    "education": r"\b(k-12|k12|higher ed(?:ucation)?|school districts?|edtech|universities|campus(?:es)?)\b",
+    "IoT/hardware": r"\b(iot|internet of things|hardware|sensors?|telematics|embedded|firmware|connected devices)\b",
+    "support & escalations": r"\b(escalat\w+|technical support|support tickets?|ticketing|incident management)\b",
+}
+
+
+def score(job, cfg=None):
+    """Return (points, reasons) for ranking the Top picks section."""
+    cfg = cfg or CFG
+    t, d = job["title"], job.get("description") or ""
+    pts, why = 0, []
+    for rx, p, label in ROLE_TIERS:
+        if rx.search(t):
+            pts += p
+            why.append(label)
+            break
+    spec = [name for name, rx in SPECIALTIES.items() if re.search(rx, t + " " + d, re.I)]
+    if spec:
+        pts += min(6, 2 * len(spec))
+        why.append("matches your " + ", ".join(spec))
+    kws = (cfg.get("himalayas_filter") or {}).get("experience_keywords") or {}
+    hits = sum(1 for p in kws.values() if re.search(p, d, re.I))
+    if hits > 3:
+        pts += min(4, hits - 3)
+    if COLORADO_RE.search(job.get("location") or "") or re.search(r"\b(headquartered|based|office)\b[^.]{0,40}\b(denver|colorado)\b", d, re.I):
+        pts += 2
+        why.append("Colorado/Denver connection")
+    pay = job.get("pay_max") or 0
+    if pay >= 130000:
+        pts += 1
+    if pay > cfg.get("top_picks", {}).get("likely_too_senior_pay", 280000):
+        pts -= 2
+        why.append("pay suggests a more senior level")
+    age = age_days(job)
+    if age is not None:
+        if age <= 14:
+            pts += 2
+            why.append(f"fresh ({age}d)")
+        elif age <= 30:
+            pts += 1
+        elif age > 60:
+            pts -= 2
+            why.append(f"old listing ({age}d)")
+    tp, treason = travel_points(d, job.get("pay_max"), cfg)
+    pts += tp
+    why.append(treason)
+    for f in job.get("flags", []):
+        if f.startswith("travel up to"):
+            continue  # travel is scored above, scaled by amount and pay
+        pts -= 2 if "individual targets" in f else 1
+    if job["source"].split(" ")[0] in ("Greenhouse", "Ashby", "Lever"):
+        pts += 1  # direct from the company's own job board
+    return pts, why
+
+
+def top_picks(matches, cfg=None):
+    cfg = cfg or CFG
+    tp = cfg.get("top_picks", {})
+    n, per_company = tp.get("count", 8), tp.get("max_per_company", 2)
+    ranked = sorted(matches, key=lambda j: (-j["score"], -(j.get("pay_max") or 0)))
+    out, per = [], {}
+    for j in ranked:
+        c = norm(j["company"])
+        if per.get(c, 0) >= per_company:
+            continue
+        per[c] = per.get(c, 0) + 1
+        out.append(j)
+        if len(out) >= n:
+            break
+    return out
+
+
+def norm(s):
+    s = re.sub(r"\b(inc|llc|ltd|corp|corporation|co|company|technologies|technology|labs|hq)\b\.?", "", (s or "").lower())
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def job_key(company, title):
+    return f"{norm(company)}|{norm(title)}"
+
+
+def plain(s):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(html.unescape(s or "")))).strip()
+
+# ---------------------------------------------------------------- networking
+
+def log(msg):
+    with LOG.open("a") as f:
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+
+
+class NotFound(Exception):
+    pass
+
+
+class RateLimited(Exception):
+    pass
+
+
+def get_json(url, headers=None, tries=4, fail_on_429=False):
+    delay = 5
+    for attempt in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={**UA, **(headers or {})})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise NotFound(url)
+            if e.code == 429 and fail_on_429:
+                raise RateLimited(url)
+            if e.code == 429 or e.code >= 500:
+                wait = int(e.headers.get("Retry-After") or delay) if e.code == 429 else delay
+                time.sleep(min(wait, 120))
+                delay *= 2
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            time.sleep(delay)
+            delay *= 2
+    raise RuntimeError(f"gave up after {tries} tries: {url}")
+
+# ---------------------------------------------------------------- sources -> common job dict
+# job = {company, title, location, remote(bool|None), description, pay_max, url, source, restrictions?}
+
+
+def src_greenhouse(slug):
+    d = get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true")
+    out = []
+    for j in d.get("jobs", []):
+        desc = plain(j.get("content"))
+        out.append(dict(company=j.get("company_name") or slug, title=j["title"],
+                        location=(j.get("location") or {}).get("name", ""), remote=None, description=desc,
+                        pay_max=pay_from_text(desc), url=j.get("absolute_url", ""), source=f"Greenhouse ({slug})",
+                        posted=to_date(j.get("first_published") or j.get("updated_at"))))
+    return out
+
+
+def src_ashby(slug):
+    d = get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=true")
+    out = []
+    for j in d.get("jobs", []):
+        if j.get("isListed") is False:
+            continue
+        comp = j.get("compensation") or {}
+        pay = None
+        for c in comp.get("summaryComponents") or []:
+            if (c.get("compensationType") or "").lower() == "salary" and (c.get("currencyCode") in (None, "USD")):
+                v = c.get("maxValue") or c.get("minValue")
+                if v:
+                    pay = max(pay or 0, annualize(float(v), c.get("interval")))
+        desc = plain(j.get("descriptionHtml") or j.get("descriptionPlain"))
+        if pay is None:
+            pay = pay_from_text(" ".join(filter(None, [comp.get("compensationTierSummary"),
+                                                        comp.get("scrapeableCompensationSalarySummary"), desc])))
+        wt = (j.get("workplaceType") or "").lower()
+        remote = True if wt == "remote" else (False if wt in ("hybrid", "onsite", "on-site") else None)
+        locs = [j.get("location") or ""] + [s.get("location", "") for s in j.get("secondaryLocations") or []]
+        out.append(dict(company=d.get("organizationName") or slug, title=j["title"], location="; ".join(filter(None, locs)),
+                        remote=remote, description=desc, pay_max=pay, url=j.get("jobUrl", ""), source=f"Ashby ({slug})",
+                        posted=to_date(j.get("publishedAt"))))
+    return out
+
+
+def src_lever(slug):
+    d = get_json(f"https://api.lever.co/v0/postings/{slug}?mode=json")
+    out = []
+    for j in d if isinstance(d, list) else []:
+        cat = j.get("categories") or {}
+        desc = plain(" ".join([j.get("descriptionPlain") or ""] +
+                              [x.get("text", "") + " " + x.get("content", "") for x in j.get("lists") or []] +
+                              [j.get("additionalPlain") or ""]))
+        sr = j.get("salaryRange") or {}
+        pay = None
+        if sr.get("max") and sr.get("currency", "USD") == "USD":
+            per = sr.get("interval", "")
+            pay = annualize(float(sr["max"]), "hour" if "hour" in per else ("month" if "month" in per else "year"))
+        if pay is None:
+            pay = pay_from_text(desc)
+        wt = (j.get("workplaceType") or "").lower()
+        remote = True if wt == "remote" else (False if wt in ("hybrid", "on-site", "onsite") else None)
+        loc = "; ".join(cat.get("allLocations") or [cat.get("location") or ""])
+        if j.get("country") and j["country"] != "US":
+            loc += f"; {j['country']}"
+        out.append(dict(company=slug, title=j.get("text", ""), location=loc, remote=remote, description=desc,
+                        pay_max=pay, url=j.get("hostedUrl", ""), source=f"Lever ({slug})",
+                        posted=to_date(j.get("createdAt"))))
+    return out
+
+
+ATS = {"greenhouse": src_greenhouse, "ashby": src_ashby, "lever": src_lever}
+
+
+def src_himalayas(cfg, stats):
+    out, discovered = [], set()
+    key = himalayas_key(cfg)
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    for q in cfg["himalayas_queries"]:
+        for page in range(1, cfg["himalayas_max_pages_per_query"] + 1):
+            url = "https://himalayas.app/jobs/api/search?" + urllib.parse.urlencode({"q": q, "country": "US", "page": page})
+            try:
+                d = get_json(url, headers, fail_on_429=True)
+            except RateLimited:
+                # Out of Himalayas allowance: skip it for this run rather than waiting for hours.
+                stats["errors"].append(f"Himalayas rate limit reached at '{q}' page {page}; skipped the rest of "
+                                       f"Himalayas this run ({len(out)} jobs collected). A free API key raises the limit.")
+                stats["himalayas_limited"] = True
+                return out
+            except Exception as e:
+                stats["errors"].append(f"himalayas '{q}' p{page}: {e}")
+                break
+            jobs = d.get("jobs") or []
+            if not jobs:
+                break
+            for j in jobs:
+                pay = j.get("maxSalary") or j.get("minSalary")
+                if pay and (j.get("currency") in (None, "USD")):
+                    pay = annualize(float(pay), "hour" if j.get("salaryPeriod") == "hourly" else
+                                    ("month" if j.get("salaryPeriod") == "monthly" else "year"))
+                else:
+                    pay = None
+                desc = plain(j.get("description"))
+                if pay is None:
+                    pay = pay_from_text(desc)
+                out.append(dict(company=j.get("companyName", ""), title=j.get("title", ""), location="Remote",
+                                remote=True, restrictions=j.get("locationRestrictions") or [], description=desc,
+                                pay_max=pay, url=j.get("applicationLink", ""), source="Himalayas",
+                                company_slug=j.get("companySlug"), posted=to_date(j.get("pubDate"))))
+            time.sleep(cfg["himalayas_delay_seconds"])
+    return out
+
+
+def src_remoteok(stats):
+    try:
+        d = get_json("https://remoteok.com/api")
+    except Exception as e:
+        stats["errors"].append(f"remoteok: {e}")
+        return []
+    out = []
+    for j in d[1:] if isinstance(d, list) else []:
+        desc = plain(j.get("description"))
+        pay = float(j["salary_max"]) if j.get("salary_max") else pay_from_text(desc)
+        out.append(dict(company=j.get("company", ""), title=j.get("position", ""), location=j.get("location") or "Remote",
+                        remote=True, description=desc, pay_max=pay or None, url=j.get("url", ""), source="Remote OK",
+                        posted=to_date(j.get("epoch") or j.get("date"))))
+    return out
+
+
+def src_remotive(stats):
+    out = []
+    for cat in ("sales-business", "customer-support", "software-dev"):
+        try:
+            d = get_json(f"https://remotive.com/api/remote-jobs?category={cat}")
+        except Exception as e:
+            stats["errors"].append(f"remotive {cat}: {e}")
+            continue
+        for j in d.get("jobs", []):
+            desc = plain(j.get("description"))
+            out.append(dict(company=j.get("company_name", ""), title=j.get("title", ""),
+                            location=j.get("candidate_required_location") or "Remote", remote=True, description=desc,
+                            pay_max=pay_from_text((j.get("salary") or "") + " " + desc), url=j.get("url", ""),
+                            source="Remotive", posted=to_date(j.get("publication_date"))))
+    return out
+
+# ---------------------------------------------------------------- company list
+
+def himalayas_key(cfg):
+    """API key from the HIMALAYAS_API_KEY env var or secrets.json (kept out of git); config.json as a fallback."""
+    if os.environ.get("HIMALAYAS_API_KEY"):
+        return os.environ["HIMALAYAS_API_KEY"]
+    if SECRETS.exists():
+        return json.loads(SECRETS.read_text()).get("himalayas_api_key", "")
+    return cfg.get("himalayas_api_key", "")
+
+
+def load_companies():
+    data = json.loads(COMPANIES.read_text()) if COMPANIES.exists() else {}
+    data.setdefault("boards", {})
+    seed = json.loads(SEED.read_text()).get("seed", []) if SEED.exists() else data.get("seed", [])
+    data["seed"] = seed
+    for s in seed:
+        data["boards"].setdefault(s, {"ats": None, "checked": None})
+    return data
+
+
+def probe(slug):
+    """Return ('greenhouse'|'ashby'|'lever'|None, jobcount) or raise on network trouble."""
+    best, count, net_err = None, -1, None
+    for name, fn in ATS.items():
+        try:
+            n = len(fn(slug))
+        except NotFound:
+            continue
+        except Exception as e:
+            net_err = e
+            continue
+        if n > count:
+            best, count = name, n
+    if best is None and net_err:
+        raise net_err
+    return best, max(count, 0)
+
+
+def validate(data, slugs):
+    def one(slug):
+        try:
+            return slug, probe(slug), None
+        except Exception as e:
+            return slug, None, str(e)[:80]
+    with ThreadPoolExecutor(8) as ex:
+        for slug, res, err in ex.map(one, slugs):
+            if err:
+                continue  # network trouble: leave unchecked, try again next time
+            data["boards"][slug] = {"ats": res[0], "checked": date.today().isoformat(), "jobs": res[1]}
+
+# ---------------------------------------------------------------- main
+
+def close_fit_title(title, hcfg):
+    """Stricter title rule for aggregator (Himalayas) results: only roles close to the user's experience."""
+    allow = re.compile(hcfg.get("title_allow", r"."), re.I)
+    block = re.compile(hcfg["title_block"], re.I) if hcfg.get("title_block") else None
+    return bool(allow.search(title)) and not (block and block.search(title))
+
+
+def experience_fit(desc, hcfg):
+    """Count distinct experience keywords in a description; require a minimum and at least one hands-on one."""
+    kws = hcfg.get("experience_keywords") or {}
+    if not kws:
+        return True
+    hit = {k for k, p in kws.items() if re.search(p, desc or "", re.I)}
+    core = set(hcfg.get("core_keywords") or [])
+    return len(hit) >= hcfg.get("min_keyword_hits", 0) and (not core or bool(hit & core))
+
+
+def evaluate(job):
+    """Return (bucket, flags) where bucket in {'match','nopay',None}."""
+    if not title_ok(job["title"], CFG.get("skip_levels", ())) or not title_location_ok(job["title"]):
+        return None, []
+    floor = CFG["min_pay_top"]
+    if job["source"] == "Himalayas":
+        hcfg = CFG.get("himalayas_filter") or {}
+        if hcfg and not close_fit_title(job["title"], hcfg):
+            return None, []
+        if hcfg and not experience_fit(job["description"], hcfg):
+            return None, []
+        floor = hcfg.get("min_pay_top", floor)
+        if job["pay_max"] is None:
+            return None, []  # de-prioritized source: only show Himalayas roles with stated pay
+    if not description_location_ok(job["description"]):
+        return None, []
+    if "restrictions" in job:
+        ok, note = himalayas_location_ok(job["restrictions"], job["description"])
+    else:
+        ok, note = location_ok(job["location"], job.get("remote"), job["description"])
+    if not ok:
+        return None, []
+    q = quota_status(job["description"])
+    if q == "individual":
+        return None, []
+    commission = "commission tied to individual targets — check" if INDIVIDUAL_COMMISSION_RE.search(job["description"] or "") else ""
+    flags = [f for f in (note, "mentions quota — check" if q == "mention" else "", commission,
+                         travel_note(job["description"])) if f]
+    if job["pay_max"] is None:
+        return "nopay", flags
+    return ("match", flags) if job["pay_max"] >= floor else (None, [])
+
+
+def listed(j):
+    a = age_days(j)
+    if a is None:
+        return "—"
+    label = "today" if a == 0 else f"{a} day{'s' if a != 1 else ''}"
+    return label if j.get("posted") else f"{label} (first seen)"
+
+
+def render_report(new, current, nopay, stats, picks=(), samsara=(), samsara_new=()):
+    def rows(items, why=False):
+        if not items:
+            return "<p class='none'>None.</p>"
+        extra = "<th>Why it stands out</th>" if why else ""
+        r = [f"<table><tr><th>Role</th><th>Company</th><th>Location</th><th>Pay (top)</th><th>Listed</th>{extra}<th>Notes</th><th>Source</th></tr>"]
+        for j in items:
+            pay = f"${j['pay_max']:,.0f}" if j.get("pay_max") else "—"
+            reason = f"<td>{html.escape('; '.join(j.get('why', [])))} <span class='meta'>(score {j.get('score', 0)})</span></td>" if why else ""
+            r.append(f"<tr><td><a href='{html.escape(j['url'])}'>{html.escape(j['title'])}</a></td>"
+                     f"<td>{html.escape(j['company'])}</td><td>{html.escape(j['location'] if 'restrictions' not in j else 'Remote (US)')}</td>"
+                     f"<td>{pay}</td><td>{listed(j)}</td>{reason}<td>{html.escape('; '.join(j['flags']))}</td><td>{html.escape(j['source'])}</td></tr>")
+        r.append("</table>")
+        return "\n".join(r)
+    how = ("Ranked by: customer-facing technical role (TAM, customer success/implementation engineer) over pure pre-sales; "
+           "overlap with your specialties (Apple devices, identity, education, IoT/hardware, support and escalations); "
+           "how many of your experience keywords the posting mentions; Colorado/Denver connection; pay of $130k+ "
+           "(very high pay counts against, as it suggests a more senior level); fresh listings (14 days or less) up, "
+           "listings over 60 days old down; travel: no travel listed scores best, more travel scores lower "
+           "(higher pay softens the travel penalty); minus points for quota, commission or location caveats; "
+           "a point for listings from the company's own job board. At most 2 per company.")
+    sam_fit = [j for j in samsara if j.get("fits")]
+    sam_rest = [j for j in samsara if not j.get("fits")]
+    errs = "".join(f"<li>{html.escape(e)}</li>" for e in stats["errors"][:30])
+    return f"""<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Remote SE job scan</title>
+<style>body{{font-family:Arial,sans-serif;margin:24px;color:#222;font-size:14px}}table{{border-collapse:collapse;width:100%;margin-bottom:18px}}
+th,td{{border-bottom:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}}th{{background:#f3f3f3}}
+h2{{margin-top:28px}}.none{{color:#777}}.meta{{color:#666;font-size:12px}}</style></head><body>
+<h1>Remote Sales/Solutions Engineer roles</h1>
+<p class="meta">Scanned {datetime.now():%Y-%m-%d %H:%M}. Filters: remote and open to Denver, CO; top of pay range ≥ ${CFG['min_pay_top']:,}; no individual quota.
+Checked {stats['jobs_seen']:,} postings from {stats['boards_ok']} company job boards plus Himalayas, Remote OK and Remotive.
+Listings marked Himalayas, Remote OK or Remotive come from those sites.</p>
+<h2>⭐ Top picks ({len(picks)})</h2><p class="meta">{how}</p>{rows(list(picks), why=True)}
+<h2>Samsara ({len(samsara)})</h2><p class="meta">Every Samsara role open to Denver. {len(samsara_new)} new since last scan.</p>
+<h3>Fits your filters ({len(sam_fit)})</h3><p class="meta">Ranked by the same score as Top picks.</p>{rows(sam_fit, why=True)}
+<h3>Other Samsara roles open to Denver ({len(sam_rest)})</h3><p class="meta">Outside your main filters; the Notes column says why (for example individual quota or pay under the floor).</p>{rows(sam_rest)}
+<h2>New since last scan ({len(new)})</h2>{rows(new)}
+<h2>All current matches ({len(current)})</h2>{rows(current)}
+<h2>Pay not listed ({len(nopay)})</h2><p class="meta">Otherwise match; no pay range found in the posting.</p>{rows(nopay)}
+{f'<h2>Errors</h2><ul class="meta">{errs}</ul>' if errs else ''}
+</body></html>"""
+
+
+def notify(summary, body):
+    subprocess.run(["notify-send", "-u", "normal", "-a", "Job scan", summary, body], check=False)
+
+
+def main():
+    global CFG
+    CFG = json.loads(CONFIG.read_text())
+    dry, quiet = "--dry-run" in sys.argv, "--no-notify" in sys.argv
+    stats = {"errors": [], "jobs_seen": 0, "boards_ok": 0}
+    data = load_companies()
+
+    if "--validate" in sys.argv:
+        validate(data, list(data["boards"]))
+        COMPANIES.write_text(json.dumps(data, indent=1))
+        ok = {k: v for k, v in data["boards"].items() if v.get("ats")}
+        print(f"{len(ok)} of {len(data['boards'])} companies have a job board: "
+              + ", ".join(f"{a}={sum(1 for v in ok.values() if v['ats'] == a)}" for a in ATS))
+        return 0
+
+    unchecked = [s for s, v in data["boards"].items() if not v.get("checked")]
+    if unchecked:
+        validate(data, unchecked)
+
+    jobs = []
+    boards = [(s, v["ats"]) for s, v in data["boards"].items() if v.get("ats")]
+    cache = os.environ.get("JOBSCAN_CACHE")  # developer aid: reuse a previous fetch when re-tuning filters
+    if cache and Path(cache).exists():
+        cached = json.loads(Path(cache).read_text())
+        return finish(cached["jobs"], cached["hima"], cached["stats"], boards, data, dry, quiet)
+
+    def fetch(b):
+        slug, ats = b
+        try:
+            return slug, ATS[ats](slug), None
+        except Exception as e:
+            return slug, [], str(e)[:100]
+    with ThreadPoolExecutor(6) as ex:
+        for slug, js, err in ex.map(fetch, boards):
+            if err:
+                stats["errors"].append(f"{slug}: {err}")
+            else:
+                stats["boards_ok"] += 1
+                jobs.extend(js)
+
+    hima = src_himalayas(CFG, stats)
+    jobs.extend(hima)
+    jobs.extend(src_remoteok(stats))
+    jobs.extend(src_remotive(stats))
+    stats["jobs_seen"] = len(jobs)
+
+    # Discover new company boards from Himalayas companies with relevant titles.
+    known = set(data["boards"])
+    cand = []
+    for j in hima:
+        s = j.get("company_slug")
+        if s and s not in known and title_ok(j["title"]) and s not in cand:
+            cand.append(s)
+    cand = cand[:CFG["max_discovery_probes"]]
+    if cand:
+        validate(data, cand)
+        for s in cand:
+            v = data["boards"].get(s, {})
+            if v.get("ats"):
+                try:
+                    jobs.extend(ATS[v["ats"]](s))
+                except Exception as e:
+                    stats["errors"].append(f"{s}: {e}")
+    if cache:
+        Path(cache).write_text(json.dumps({"jobs": jobs, "hima": hima, "stats": stats}))
+    return finish(jobs, hima, stats, boards, data, dry, quiet)
+
+
+def samsara_roles(jobs):
+    """Every Samsara role open to Denver, *without* the pay and quota filters (this replaces the old
+    standalone Samsara watcher). Roles the main filters would hide are kept but labeled."""
+    out = {}
+    for j in jobs:
+        if not j["source"].startswith("Greenhouse (samsara)"):
+            continue
+        if not title_ok(j["title"], CFG.get("skip_levels", ())) or not title_location_ok(j["title"]):
+            continue
+        if not description_location_ok(j["description"]):
+            continue
+        ok, note = location_ok(j["location"], j.get("remote"), j["description"])
+        if not ok:
+            continue
+        flags = [note] if note else []
+        q = quota_status(j["description"])
+        if q == "individual":
+            flags.append("individual quota")
+        elif q == "mention":
+            flags.append("mentions quota — check")
+        if INDIVIDUAL_COMMISSION_RE.search(j["description"] or ""):
+            flags.append("commission tied to individual targets — check")
+        if j["pay_max"] is None:
+            flags.append("pay not listed")
+        elif j["pay_max"] < CFG["min_pay_top"]:
+            flags.append(f"top of range under ${CFG['min_pay_top']:,}")
+        t = travel_note(j["description"])
+        if t:
+            flags.append(t)
+        key = job_key(j["company"], j["title"])
+        out[key] = {**j, "flags": flags, "key": key}
+    return sorted(out.values(), key=lambda j: -(j["pay_max"] or 0))
+
+
+def finish(jobs, hima, stats, boards, data, dry, quiet):
+    # Filter and dedupe (prefer direct job-board listings over aggregators).
+    best = {}
+    for j in jobs:
+        bucket, flags = evaluate(j)
+        if not bucket:
+            continue
+        j = {**j, "bucket": bucket, "flags": flags, "key": job_key(j["company"], j["title"])}
+        prev = best.get(j["key"])
+        direct = lambda x: x["source"].split(" ")[0] in ("Greenhouse", "Ashby", "Lever")
+        if prev is None or (direct(j) and not direct(prev)) or (prev["bucket"] == "nopay" and bucket == "match"):
+            best[j["key"]] = j
+    matches = sorted((j for j in best.values() if j["bucket"] == "match"), key=lambda j: -j["pay_max"])
+    nopay = sorted((j for j in best.values() if j["bucket"] == "nopay"), key=lambda j: j["company"].lower())
+
+    first_run = not SEEN.exists()
+    state = json.loads(SEEN.read_text()) if SEEN.exists() else {}
+    if isinstance(state, list):
+        state = {"keys": state, "himalayas_baselined": False}
+    seen = set(state.get("keys", []))
+    first_seen = dict(state.get("first_seen", {}))
+    today = date.today().isoformat()
+    for j in matches + nopay:
+        first_seen.setdefault(j["key"], today)
+        j["first_seen"] = first_seen[j["key"]]
+        j["score"], j["why"] = score(j)
+    picks = top_picks(matches)
+    samsara = samsara_roles(jobs)
+    match_keys = {j["key"] for j in matches}
+    for j in samsara:
+        first_seen.setdefault(j["key"], today)
+        j["first_seen"] = first_seen[j["key"]]
+        j["fits"] = j["key"] in match_keys
+        j["score"], j["why"] = score(j)
+    # Roles that pass the main filters first (by ranking score), then the rest (also by score).
+    samsara.sort(key=lambda j: (not j["fits"], -j["score"], -(j.get("pay_max") or 0)))
+    samsara_baseline = "samsara_seen" not in state  # first run with this section: no alert flood
+    samsara_seen = set(state.get("samsara_seen", []))
+    samsara_new = [] if samsara_baseline else [j for j in samsara if j["key"] not in samsara_seen]
+    new = [j for j in matches if j["key"] not in seen]
+    # The first run where Himalayas actually returns jobs is a quiet baseline for its listings, so a
+    # source coming online doesn't produce a flood of "new" alerts for roles that were already open.
+    hima_baseline = bool(hima) and not state.get("himalayas_baselined")
+    hima_baseline_count = 0
+    if hima_baseline and not first_run:
+        hima_new = [j for j in new if j["source"] == "Himalayas"]
+        hima_baseline_count = len(hima_new)
+        new = [j for j in new if j["source"] != "Himalayas"]
+
+    summary = (f"{len(jobs)} postings, {stats['boards_ok']}/{len(boards)} boards OK, {len(hima)} from Himalayas; "
+               f"{len(matches)} matches ({len(new)} new), {len(nopay)} pay-not-listed, {len(stats['errors'])} errors")
+    if dry:
+        print(summary)
+        print("== TOP PICKS ==")
+        for j in picks:
+            print(f"  [{j['score']:>2}] ${j['pay_max']:>9,.0f} | {listed(j):>18} | {j['title']} | {j['company']} | {'; '.join(j['why'])} | {'; '.join(j['flags'])}")
+        print("== SAMSARA ==")
+        for j in samsara:
+            pay = f"${j['pay_max']:,.0f}" if j.get("pay_max") else "—"
+            print(f"  {'FITS' if j['fits'] else '    '} [{j['score']:>2}] {pay:>10} | {listed(j):>18} | {j['title']} | {j['location'][:50]} | {'; '.join(j['flags'])}")
+        print("== ALL ==")
+        for j in matches:
+            print(f"{'NEW ' if j in new else '    '}${j['pay_max']:>9,.0f} | {j['title']} | {j['company']} | {j['location'][:60]} | {j['source']} | {'; '.join(j['flags'])} | {j['url']}")
+        print(f"-- pay not listed: {len(nopay)}")
+        for j in nopay[:25]:
+            print(f"     {j['title']} | {j['company']} | {j['location'][:60]} | {j['url']}")
+        for e in stats["errors"][:20]:
+            print("ERR", e)
+        COMPANIES.write_text(json.dumps(data, indent=1))
+        return 0
+
+    REPORT.write_text(render_report(new, matches, nopay, stats, picks, samsara, samsara_new))
+    COMPANIES.write_text(json.dumps(data, indent=1))
+    current = {j["key"] for j in matches + nopay + samsara}
+    samsara_ok = any(s.startswith("samsara") for s, _ in boards) and not any(e.startswith("samsara:") for e in stats["errors"])
+    SEEN.write_text(json.dumps({"keys": sorted(seen | {j["key"] for j in matches}),
+                                "samsara_seen": sorted(samsara_seen | {j["key"] for j in samsara}) if samsara_ok
+                                else sorted(samsara_seen),
+                                "first_seen": {k: v for k, v in first_seen.items() if k in current},
+                                "himalayas_baselined": state.get("himalayas_baselined", False) or bool(hima)}, indent=0))
+    if "--open" in sys.argv:
+        subprocess.run(["xdg-open", str(REPORT)], check=False)
+    log(summary)
+    for j in new:
+        log(f"NEW ${j['pay_max']:,.0f} | {j['title']} | {j['company']} | {j['url']}")
+
+    if not quiet:
+        failed_sources = len(stats["errors"]) > max(10, (len(boards) + 3) // 2)
+        if first_run:
+            notify(f"Job scan set up: {len(matches)} current remote SE roles ($100k+)", f"Report: {REPORT}")
+        elif new:
+            lines = [f"• {j['title']} — {j['company']} (${j['pay_max']:,.0f})" for j in new[:3]]
+            more = f"\n…and {len(new) - 3} more" if len(new) > 3 else ""
+            notify(f"{len(new)} new remote SE role(s) ($100k+)", "\n".join(lines) + more + f"\n\nReport: {REPORT}")
+        if samsara_new:
+            lines = [f"• {j['title']}" + (f" ({'; '.join(j['flags'])})" if j["flags"] else "") for j in samsara_new[:3]]
+            more = f"\n…and {len(samsara_new) - 3} more" if len(samsara_new) > 3 else ""
+            notify(f"{len(samsara_new)} new Samsara role(s) open to Denver", "\n".join(lines) + more + f"\n\nReport: {REPORT}")
+        if hima_baseline_count:
+            notify(f"Himalayas added {hima_baseline_count} current remote SE roles",
+                   f"First successful Himalayas scan; these are already-open roles, listed in the report. Report: {REPORT}")
+        if failed_sources:
+            notify("Job scan had errors", f"{len(stats['errors'])} sources failed. See {LOG}")
+    return 0
+
+
+CFG = {"min_pay_top": 100000}
+
+if __name__ == "__main__":
+    sys.exit(main())

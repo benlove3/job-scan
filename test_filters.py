@@ -1,0 +1,339 @@
+"""Unit tests for scan_jobs.py filters. Run: python3 -I test_filters.py"""
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("scan_jobs", Path(__file__).resolve().parent / "scan_jobs.py")
+sj = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sj)
+
+
+class Titles(unittest.TestCase):
+    def test_included(self):
+        for t in ["Enterprise Core Sales Engineer - West", "Senior Solutions Engineer, Enterprise",
+                  "Technical Account Manager", "Sr. Technical Account Manager", "Solutions Architect - Federal",
+                  "Implementation Architect", "Customer Engineer", "Solutions Consultant, Mid-Market",
+                  "Staff Partner Engineer", "Presales Engineer", "Solutions Integration Engineer IV"]:
+            self.assertTrue(sj.title_ok(t), t)
+
+    def test_excluded(self):
+        for t in ["Director, Field Sales Engineering", "Manager, Mid-Market Sales Engineering-Mexico",
+                  "Senior Solutions Architect Operations Manager", "Account Executive, Enterprise",
+                  "Software Engineer", "Head of Solutions Engineering", "Sales Engineering Manager",
+                  "Solutions Engineer Intern", "Forward Deployed Engineer", "Leader, Solutions Engineer, Splunk FSI",
+                  "Sr. Principal Mechanical Integration Engineer", "Senior System Integration Engineer, Memory",
+                  "Field Engineer, Data Center Design and Engineering"]:
+            self.assertFalse(sj.title_ok(t), t)
+
+    def test_skip_levels(self):
+        levels = ["principal", "staff", "lead"]
+        self.assertFalse(sj.title_ok("Principal Solutions Architect", levels))
+        self.assertFalse(sj.title_ok("Staff Solutions Architect, AI Subject Matter Expert", levels))
+        self.assertTrue(sj.title_ok("Senior Solutions Engineer, Enterprise", levels))
+
+    def test_title_location(self):
+        for t in ["Sales Engineer - Seattle", "Solutions Architect, AI Infrastructure (SF/NYC, Hybrid)",
+                  "Senior Solutions Engineer - APAC", "Senior Sales Engineer (East/Central)",
+                  "Senior Security Solution Architect: Presales - Southern California",
+                  "Senior Sales  Engineer - New York", "Senior Solution Engineer, Partnerships - Brazil",
+                  "Senior Solutions Engineer, Acquisition | West Coast | Remote"]:
+            self.assertFalse(sj.title_location_ok(t), t)
+        for t in ["Enterprise Core Sales Engineer - West", "Solutions Architect - Federal",
+                  "Sales Engineer - Central US", "Solutions Engineer, Mid-Market", "Sales Engineer - Denver"]:
+            self.assertTrue(sj.title_location_ok(t), t)
+
+    def test_description_location(self):
+        self.assertFalse(sj.description_location_ok("This is a hybrid role requiring 3 days a week in the office."))
+        self.assertFalse(sj.description_location_ok("Candidates must reside in the Seattle metro area."))
+        self.assertTrue(sj.description_location_ok("Candidates must reside in the United States."))
+        self.assertTrue(sj.description_location_ok("Must be located in Colorado or Utah."))
+        self.assertTrue(sj.description_location_ok("Fully remote with up to 50% travel."))
+        self.assertFalse(sj.description_location_ok("Job posted: 8/28/2026 Location: Remote Canada, Pacific Time hours"))
+        self.assertTrue(sj.description_location_ok("Location: Remote US, any time zone"))
+        jamf = ("This is a remote position available to individuals residing in the Midwest Territory areas. "
+                "Please note that we are only able to consider applicants who are currently based in the Midwest Territory areas.")
+        self.assertFalse(sj.description_location_ok(jamf))
+        self.assertTrue(sj.description_location_ok("Open to candidates residing in the United States."))
+        self.assertTrue(sj.description_location_ok("Open to candidates residing in Colorado, Utah, or Arizona."))
+        self.assertTrue(sj.description_location_ok("We're headquartered in Denver, Colorado with employees around the globe."))
+
+    def test_individual_commission_flag(self):
+        j = dict(company="X", title="Sales Engineer", location="Remote - US", remote=None, pay_max=150000, url="u",
+                 source="Greenhouse (x)", description="OTE includes estimated commission based on achieving 100% of "
+                 "performance targets. Commission varies based on individual performance results.")
+        bucket, flags = sj.evaluate(j)
+        self.assertEqual(bucket, "match")
+        self.assertIn("commission tied to individual targets — check", flags)
+
+    def test_travel_note(self):
+        self.assertEqual(sj.travel_note("Travel of 50 to 75% is required to support customers"), "travel up to 75%")
+        self.assertEqual(sj.travel_note("This position requires travel up to 50% of the time"), "travel up to 50%")
+        self.assertEqual(sj.travel_note("Some travel required"), "")
+        self.assertEqual(sj.travel_note("Up to 20% travel"), "")
+
+    def test_travel_percent(self):
+        self.assertEqual(sj.travel_percent("Great remote role."), 0)                      # not mentioned
+        self.assertEqual(sj.travel_percent("This role has no travel."), 0)
+        self.assertEqual(sj.travel_percent("Occasional travel to customer sites."), 10)
+        self.assertEqual(sj.travel_percent("Frequent travel across the region."), 50)
+        self.assertEqual(sj.travel_percent("Willingness to travel is required."), 25)
+        self.assertEqual(sj.travel_percent("Travel up to 30%."), 30)
+
+    def test_travel_points(self):
+        cfg = {"top_picks": {}}
+        self.assertEqual(sj.travel_points("Remote role.", 120000, cfg)[0], 2)            # not mentioned = no travel
+        self.assertEqual(sj.travel_points("No travel required.", 120000, cfg)[0], 2)
+        self.assertEqual(sj.travel_points("Occasional travel.", 120000, cfg)[0], -1)
+        self.assertEqual(sj.travel_points("Travel up to 50%.", 120000, cfg)[0], -4)
+        self.assertEqual(sj.travel_points("Travel up to 50%.", 170000, cfg)[0], -3)       # softened by pay
+        self.assertEqual(sj.travel_points("Travel up to 50%.", 230000, cfg)[0], -2)
+        self.assertEqual(sj.travel_points("Occasional travel.", 230000, cfg)[0], 0)       # never turns positive
+        self.assertEqual(sj.travel_points("Travel of 50 to 75% is required.", 230000, cfg)[0], -4)
+
+
+class Locations(unittest.TestCase):
+    def ok(self, loc, remote=None, desc=""):
+        return sj.location_ok(loc, remote, desc)[0]
+
+    def test_colorado_in_state_list(self):
+        self.assertTrue(self.ok("Remote - AZ; Remote - CA; Remote - CO; Remote - NV; Remote - OR; Remote - Seattle"))
+
+    def test_state_list_without_colorado(self):
+        self.assertFalse(self.ok("Remote - MI; Remote - MN; Remote - MO; Remote - OH; Remote - WI"))
+        self.assertFalse(self.ok("Remote - OK; Remote - TX"))
+        # "USA" here only names the state's country (Datadog / Fivetran formats)
+        self.assertFalse(self.ok("California, USA, Remote"))
+        self.assertFalse(self.ok("Illinois, USA, Remote; Texas, USA, Remote"))
+        self.assertFalse(self.ok("Remote, California, United States, AMER"))
+        self.assertFalse(self.ok("Connecticut; Delaware; Florida; Northeast - United States"))
+
+    def test_us_wide_entry_alongside_cities(self):
+        ok, note = sj.location_ok("Remote (US); Remote (Canada); San Francisco, CA; New York, NY (HQ)")
+        self.assertTrue(ok)
+        self.assertIn("confirm", note)
+        self.assertTrue(self.ok("Remote - US; San Francisco; New York"))
+        self.assertTrue(self.ok("US-IL-Remote; Dallas, TX; US-CO-Denver"))
+
+    def test_us_wide(self):
+        self.assertTrue(self.ok("Remote - US"))
+        self.assertTrue(self.ok("Remote, United States"))
+        self.assertTrue(self.ok("Remote US"))
+        self.assertTrue(self.ok("Remote, Colorado, United States, AMER"))
+
+    def test_not_remote(self):
+        self.assertFalse(self.ok("San Francisco, CA • New York, NY • United States"))
+        self.assertFalse(self.ok("Boston, Massachusetts, USA"))
+        self.assertFalse(self.ok("Dublin, Ireland", remote=False))
+
+    def test_foreign(self):
+        self.assertFalse(self.ok("Remote - United Kingdom"))
+        self.assertFalse(self.ok("Remote - Islamabad & Lahore"))
+        self.assertFalse(self.ok("Remote, South Korea"))
+        self.assertFalse(self.ok("Remote - Mexico"))
+        self.assertFalse(self.ok("BR-Brazil-Remote; BR-Sao Paulo-WW"))
+        self.assertTrue(self.ok("Remote (US); Remote (Canada)"))  # US option present -> allowed
+
+    def test_source_remote_flag(self):
+        self.assertTrue(self.ok("Denver, CO", remote=True))
+        self.assertFalse(self.ok("New York, NY", remote=True))  # remote but restricted to NY area
+
+    def test_description_excludes_colorado(self):
+        self.assertFalse(self.ok("Remote - US", desc="This role is open to US residents, excluding Colorado, Hawaii and Alaska."))
+        self.assertTrue(self.ok("Remote - US", desc="Open to all US states except San Francisco Bay Area metros."))
+
+    def test_himalayas(self):
+        self.assertTrue(sj.himalayas_location_ok(["United States"])[0])
+        self.assertTrue(sj.himalayas_location_ok([])[0])
+        self.assertFalse(sj.himalayas_location_ok(["Canada", "United Kingdom"])[0])
+
+
+class Pay(unittest.TestCase):
+    def test_greenhouse_range(self):
+        self.assertEqual(sj.pay_from_text("Annual OTE Salary $139,400 — $184,500 USD"), 184500)
+
+    def test_k_suffix(self):
+        self.assertEqual(sj.pay_from_text("The range is $150K - $200K plus equity"), 200000)
+
+    def test_hourly(self):
+        self.assertEqual(sj.pay_from_text("Pay: $45 - $60 per hour"), 60 * 2080)
+
+    def test_ignores_funding_and_stipends(self):
+        self.assertIsNone(sj.pay_from_text("We raised $100M and offer a $1,500 home office stipend"))
+        self.assertIsNone(sj.pay_from_text("a $2 billion market"))
+
+    def test_annualize(self):
+        self.assertEqual(sj.annualize(50, "hour"), 104000)
+        self.assertEqual(sj.annualize(120000, "year"), 120000)
+
+
+class Quota(unittest.TestCase):
+    def test_individual_dropped(self):
+        samsara = ("An Enterprise Sales Engineer will still carry a quota, so a successful Enterprise Sales "
+                   "Engineer will maintain a clear focus on retiring quota")
+        self.assertEqual(sj.quota_status(samsara), "individual")
+        self.assertEqual(sj.quota_status("This is a quota-carrying role."), "individual")
+        self.assertEqual(sj.quota_status("You will own an individual sales quota"), "individual")
+        self.assertEqual(sj.quota_status("consistently exceed your quarterly quota"), "individual")
+
+    def test_team_ok(self):
+        self.assertEqual(sj.quota_status("You'll help the team meet its team quota each quarter"), "mention")
+        self.assertEqual(sj.quota_status("Compensation includes a bonus tied to team quota attainment"), "mention")
+
+    def test_none(self):
+        self.assertEqual(sj.quota_status("Base salary plus OTE commission and equity"), "")
+
+
+class Evaluate(unittest.TestCase):
+    def job(self, **kw):
+        base = dict(company="X", title="Technical Account Manager", location="Remote - US", remote=None,
+                    description="Great role.", pay_max=130050, url="u", source="Greenhouse (x)")
+        base.update(kw)
+        return base
+
+    def test_match(self):
+        self.assertEqual(sj.evaluate(self.job())[0], "match")
+
+    def test_low_pay(self):
+        self.assertIsNone(sj.evaluate(self.job(pay_max=95000))[0])
+
+    def test_top_of_range_counts(self):
+        # Samsara Solutions Integration Engineer III: $87,465-$117,600
+        self.assertEqual(sj.evaluate(self.job(title="Solutions Integration Engineer III", pay_max=117600))[0], "match")
+
+    def test_no_pay(self):
+        self.assertEqual(sj.evaluate(self.job(pay_max=None))[0], "nopay")
+
+    def test_quota_dropped(self):
+        self.assertIsNone(sj.evaluate(self.job(description="You will carry a quota."))[0])
+
+
+class DatesAndScoring(unittest.TestCase):
+    def test_to_date(self):
+        self.assertEqual(sj.to_date("2026-10-22T00:41:23-04:00"), "2026-10-22")   # Greenhouse
+        self.assertEqual(sj.to_date("2026-06-25T09:59:57.840+00:00"), "2026-06-25")  # Ashby
+        self.assertEqual(sj.to_date(1792767640768), "2026-10-23")                 # Lever (ms)
+        self.assertEqual(sj.to_date(1795110529), "2026-11-19")                    # Himalayas (s)
+        self.assertIsNone(sj.to_date(None))
+        self.assertIsNone(sj.to_date("soon"))
+
+    def test_age(self):
+        from datetime import date
+        self.assertEqual(sj.age_days({"posted": "2026-11-01"}, date(2026, 11, 29)), 28)
+        self.assertEqual(sj.age_days({"first_seen": "2026-11-28"}, date(2026, 11, 29)), 1)
+        self.assertIsNone(sj.age_days({}))
+
+    def base(self, **kw):
+        j = dict(company="X", title="Technical Account Manager", location="USA - Remote", description="",
+                 pay_max=140000, url="u", source="Greenhouse (x)", flags=[], posted=None)
+        j.update(kw)
+        return j
+
+    def test_ping_like_role_scores_high(self):
+        ping = self.base(company="Ping Identity", description="We're headquartered in Denver, Colorado. Identity "
+                         "management, SSO, escalation of support tickets, SaaS cloud APIs, integrations, troubleshoot.")
+        generic = self.base(title="Sales Engineer", description="Sell our product.")
+        self.assertGreater(sj.score(ping)[0], sj.score(generic)[0] + 5)
+        self.assertIn("Colorado/Denver connection", sj.score(ping)[1])
+
+    def test_flags_and_age_lower_score(self):
+        clean = self.base()
+        flagged = self.base(flags=["mentions quota — check", "commission tied to individual targets — check"])
+        self.assertEqual(sj.score(clean)[0] - sj.score(flagged)[0], 3)
+        from datetime import date, timedelta
+        fresh = self.base(posted=(date.today() - timedelta(days=3)).isoformat())
+        old = self.base(posted=(date.today() - timedelta(days=90)).isoformat())
+        self.assertEqual(sj.score(fresh)[0] - sj.score(old)[0], 4)
+
+    def test_specialties_ignore_boilerplate(self):
+        eeo = self.base(title="Sales Engineer", description="We do not discriminate based on sexual orientation, gender "
+                        "identity or expression. Education: Bachelor's degree. Works across devices.")
+        self.assertFalse(any("matches your" in w for w in sj.score(eeo)[1]))
+        real = self.base(description="Support K-12 school districts with SSO and Jamf-managed iPad fleets.")
+        why = " ".join(sj.score(real)[1])
+        for name in ("Apple devices", "identity", "education"):
+            self.assertIn(name, why)
+
+    def test_hybrid_boilerplate_and_except_lists(self):
+        self.assertTrue(sj.description_location_ok(
+            "Our teams contribute effectively, whether they are working on-site, in a hybrid model, or fully remotely."))
+        self.assertTrue(sj.description_location_ok("This is a remote position open to candidates residing in the US "
+                        "except the San Francisco Bay Metro Area, NYC Metro Area, and Washington, D.C. Metro Area."))
+        self.assertFalse(sj.description_location_ok("This position is not remote; it is a hybrid position based in Austin."))
+
+    def test_top_picks_limits_per_company(self):
+        jobs = [dict(self.base(company="A", title=f"TAM {i}"), score=10 - i) for i in range(4)]
+        jobs += [dict(self.base(company="B"), score=1)]
+        picks = sj.top_picks(jobs, {"top_picks": {"count": 3, "max_per_company": 2}})
+        self.assertEqual([p["company"] for p in picks], ["A", "A", "B"])
+
+
+class SamsaraSection(unittest.TestCase):
+    def j(self, title, loc, desc="", pay=184500):
+        return dict(company="Samsara", title=title, location=loc, remote=None, description=desc, pay_max=pay,
+                    url="u", source="Greenhouse (samsara)")
+
+    def test_keeps_quota_roles_but_labels_them(self):
+        west = self.j("Enterprise Core Sales Engineer - West",
+                      "Remote - AZ; Remote - CA; Remote - CO; Remote - NV; Remote - OR; Remote - Seattle",
+                      "An Enterprise Sales Engineer will still carry a quota.")
+        tam = self.j("Technical Account Manager", "Remote - US; USA", pay=130050)
+        low = self.j("Solutions Integration Engineer III", "Remote - US", pay=95000)
+        out = {r["title"]: r for r in sj.samsara_roles([west, tam, low])}
+        self.assertIn("individual quota", out["Enterprise Core Sales Engineer - West"]["flags"])
+        self.assertEqual(out["Technical Account Manager"]["flags"], [])
+        self.assertTrue(any("under" in f for f in out["Solutions Integration Engineer III"]["flags"]))
+
+    def test_drops_roles_not_open_to_denver(self):
+        midwest = self.j("Sales Engineer, Mid Market - Midwest", "Remote - MI; Remote - MN; Remote - MO; Remote - OH; Remote - WI")
+        other_co = dict(self.j("Technical Account Manager", "Remote - US"), company="Motive", source="Greenhouse (gomotive)")
+        self.assertEqual(sj.samsara_roles([midwest, other_co]), [])
+
+
+class HimalayasStrict(unittest.TestCase):
+    def setUp(self):
+        import json
+        self.saved = sj.CFG
+        sj.CFG = json.loads((Path(__file__).resolve().parent / "config.json").read_text())
+
+    def tearDown(self):
+        sj.CFG = self.saved
+
+    FIT = ("Remote role supporting SaaS customers: troubleshoot API integrations, run demos, "
+           "and partner with our technical support team.")
+
+    def job(self, title, pay=150000, desc=FIT):
+        return dict(company="X", title=title, location="Remote", remote=True, restrictions=["United States"],
+                    description=desc, pay_max=pay, url="u", source="Himalayas")
+
+    def test_experience_fit(self):
+        self.assertIsNone(sj.evaluate(self.job("Energy Solutions Consultant", desc="Help businesses cut power bills."))[0])
+        self.assertIsNone(sj.evaluate(self.job("Solutions Consultant", desc="Run demos and onboard new merchants."))[0])
+        self.assertEqual(sj.evaluate(self.job("Technical Account Manager"))[0], "match")
+
+    def test_new_regions(self):
+        self.assertFalse(sj.title_location_ok("Sales Engineer, Identity Security - Mid-West"))
+        self.assertFalse(sj.title_location_ok("Sr. Solutions Engineer, Enterprise (TOLA)"))
+
+    def test_close_fit_kept(self):
+        for t in ["Technical Account Manager", "Senior Solutions Engineer", "Sales Engineer",
+                  "Customer Success Engineer", "Implementation Consultant"]:
+            self.assertEqual(sj.evaluate(self.job(t))[0], "match", t)
+
+    def test_off_target_dropped(self):
+        for t in ["Senior Solutions Architect, AI Factory", "Field Sales Engineer", "Salesforce Solution Engineer",
+                  "Investment Solutions Consultant", "Senior Cybersecurity Pre-Sales Technical Architect",
+                  "Solution Architect (Fiber)"]:
+            self.assertIsNone(sj.evaluate(self.job(t))[0], t)
+
+    def test_higher_floor_and_no_pay(self):
+        self.assertIsNone(sj.evaluate(self.job("Sales Engineer", 120000))[0])
+        self.assertIsNone(sj.evaluate(self.job("Sales Engineer", None))[0])
+        # company job boards keep the $100k floor
+        board = dict(self.job("Sales Engineer", 120000), source="Greenhouse (x)", location="Remote - US")
+        board.pop("restrictions")
+        self.assertEqual(sj.evaluate(board)[0], "match")
+
+
+if __name__ == "__main__":
+    sys.exit(not unittest.main(exit=False, verbosity=1).result.wasSuccessful())
