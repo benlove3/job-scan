@@ -23,6 +23,8 @@
  ],
  "himalayas_max_pages_per_query": 40,
  "himalayas_delay_seconds": 1.2,
+ "himalayas_requests_per_minute": 50,
+ "board_workers": 12,
  "max_discovery_probes": 40,
  "himalayas_filter": {
   "min_pay_top": 130000,

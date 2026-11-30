@@ -362,6 +362,163 @@ class SamsaraSection(unittest.TestCase):
         self.assertEqual(sj.samsara_roles([midwest, other_co]), [])
 
 
+class FakeClock:
+    def __init__(self):
+        self.t, self.slept = 0.0, []
+
+    def clock(self):
+        return self.t
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.t += s
+
+
+class HimalayasPacing(unittest.TestCase):
+    CFG = {"himalayas_queries": ["sales engineer"], "himalayas_max_pages_per_query": 3, "himalayas_delay_seconds": 1.2}
+
+    def setUp(self):
+        self.saved_key = sj.himalayas_key
+        sj.himalayas_key = lambda cfg: "test-key"
+
+    def tearDown(self):
+        sj.himalayas_key = self.saved_key
+
+    def page(self, n=1):
+        return {"jobs": [{"title": f"SE {i}", "companyName": "Acme", "applicationLink": f"https://x/{i}"} for i in range(n)]}
+
+    def test_pacer_allows_a_burst_then_waits_for_the_window(self):
+        fc = FakeClock()
+        p = sj.Pacer(per_minute=3, clock=fc.clock, sleep=fc.sleep)
+        for _ in range(3):
+            p.wait(); p.record(); fc.t += 1
+        self.assertEqual(fc.slept, [])
+        p.wait()                                   # 4th request in the same minute must wait
+        self.assertAlmostEqual(fc.slept[0], 57.05)
+
+    def test_cached_responses_dont_use_the_allowance(self):
+        fc = FakeClock()
+        p = sj.Pacer(per_minute=2, clock=fc.clock, sleep=fc.sleep)
+        for _ in range(10):
+            p.wait(); p.record(cached=True)
+        self.assertEqual(fc.slept, [])
+
+    def test_no_key_uses_fixed_pause_between_requests(self):
+        fc = FakeClock()
+        p = sj.Pacer(fixed_delay=1.2, clock=fc.clock, sleep=fc.sleep)
+        for _ in range(3):
+            p.wait()
+        self.assertEqual(fc.slept, [1.2, 1.2])
+
+    def test_short_retry_after_is_waited_out(self):
+        fc, calls = FakeClock(), []
+
+        def fetch(url, headers, fail_on_429, meta):
+            calls.append(url)
+            if len(calls) == 2:
+                raise sj.RateLimited(url, retry_after=20)
+            return self.page() if len(calls) < 4 else {"jobs": []}
+        stats = {"errors": []}
+        out = sj.src_himalayas(self.CFG, stats, status={}, fetch=fetch,
+                               pacer=sj.Pacer(per_minute=50, clock=fc.clock, sleep=fc.sleep))
+        self.assertEqual(len(out), 2)               # page 1, then page 2 after the retry
+        self.assertIn(21, fc.slept)
+        self.assertEqual(stats["errors"], [])
+        self.assertFalse(stats.get("himalayas_limited"))
+
+    def test_long_retry_after_skips_himalayas_for_the_run(self):
+        fc = FakeClock()
+
+        def fetch(url, headers, fail_on_429, meta):
+            raise sj.RateLimited(url, retry_after=3600, details="Retry-After: 3600, X-RateLimit-Remaining: 0")
+        stats = {"errors": []}
+        out = sj.src_himalayas(self.CFG, stats, status={}, fetch=fetch,
+                               pacer=sj.Pacer(per_minute=50, clock=fc.clock, sleep=fc.sleep))
+        self.assertEqual(out, [])
+        self.assertTrue(stats["himalayas_limited"])
+        self.assertEqual(fc.slept, [])              # didn't sit and wait an hour
+        self.assertIn("X-RateLimit-Remaining: 0", stats["errors"][0])
+
+    def test_429_without_retry_after_waits_a_minute_then_counts_every_request(self):
+        fc, calls = FakeClock(), []
+
+        def fetch(url, headers, fail_on_429, meta):
+            calls.append(url)
+            if len(calls) == 1:
+                raise sj.RateLimited(url)
+            meta["cached"] = True
+            return self.page() if len(calls) < 4 else {"jobs": []}
+        stats = {"errors": []}
+        pacer = sj.Pacer(per_minute=50, clock=fc.clock, sleep=fc.sleep)
+        out = sj.src_himalayas(self.CFG, stats, status={}, fetch=fetch, pacer=pacer)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(fc.slept, [61])
+        self.assertTrue(pacer.strict)
+        self.assertEqual(len(pacer.recent), 3)      # cached replies after the wait count (the 429 aged out)
+
+
+class BoardRecheck(unittest.TestCase):
+    def setUp(self):
+        self.saved = (sj.ATS, sj.probe)
+
+    def tearDown(self):
+        sj.ATS, sj.probe = self.saved
+
+    def run_recheck(self, found):
+        sj.probe = lambda slug: found[slug]
+        sj.ATS = {"lever": lambda s: [], "ashby": lambda s: [{"title": f"{s} job"}], "greenhouse": lambda s: []}
+        data = {"boards": {"latch": {"ats": "lever", "checked": "2026-11-01"},
+                           "kraken": {"ats": "lever", "checked": "2026-11-01"}}}
+        stats = {"errors": [], "boards_ok": 0, "gone_boards": ["latch", "kraken"]}
+        return sj.recheck_gone_boards(data, stats), data, stats
+
+    def test_moved_board_is_fetched_from_its_new_system(self):
+        jobs, data, stats = self.run_recheck({"latch": ("ashby", 1), "kraken": (None, 0)})
+        self.assertEqual(jobs, [{"title": "latch job"}])
+        self.assertEqual(data["boards"]["latch"]["ats"], "ashby")
+        self.assertIsNone(data["boards"]["kraken"]["ats"])     # gone everywhere: no longer fetched
+        self.assertEqual(stats["errors"], [])
+        self.assertEqual(stats["boards_ok"], 1)
+        self.assertEqual(len(stats["notes"]), 2)
+
+    def test_board_still_on_same_system_is_reported_once(self):
+        jobs, data, stats = self.run_recheck({"latch": ("lever", 3), "kraken": ("lever", 2)})
+        self.assertEqual(jobs, [])
+        self.assertEqual(len(stats["errors"]), 2)
+
+
+class FetchAll(unittest.TestCase):
+    def test_sources_run_at_the_same_time_and_keep_board_first_order(self):
+        import threading
+        import time
+        saved = (sj.ATS, sj.src_himalayas, sj.src_remoteok, sj.src_remotive, sj.CFG)
+        running, peak, lock = [0], [0], threading.Lock()
+
+        def slow(name):
+            def f(*a, **k):
+                with lock:
+                    running[0] += 1
+                    peak[0] = max(peak[0], running[0])
+                time.sleep(0.2)
+                with lock:
+                    running[0] -= 1
+                return [{"source": name}]
+            return f
+        try:
+            sj.ATS = {"greenhouse": slow("board")}
+            sj.src_himalayas, sj.src_remoteok, sj.src_remotive = slow("hima"), slow("rok"), slow("rem")
+            sj.CFG = {"board_workers": 4}
+            start = time.time()
+            jobs, hima = sj.fetch_all([("a", "greenhouse"), ("b", "greenhouse")], {"errors": [], "boards_ok": 0})
+            elapsed = time.time() - start
+        finally:
+            sj.ATS, sj.src_himalayas, sj.src_remoteok, sj.src_remotive, sj.CFG = saved
+        self.assertEqual([j["source"] for j in jobs], ["board", "board", "hima", "rok", "rem"])
+        self.assertEqual(hima, [{"source": "hima"}])
+        self.assertGreaterEqual(peak[0], 3)         # boards and Himalayas overlapped
+        self.assertLess(elapsed, 0.75)              # one after another would take 1.0 s
+
+
 class HimalayasStrict(unittest.TestCase):
     def setUp(self):
         import json
@@ -437,6 +594,11 @@ class ScoreParts(unittest.TestCase):
         for j in (a, b):
             j["score"] = sj.weighted_total(j["parts"], cfg["top_picks"]["weights"])
         self.assertEqual([j["company"] for j in sj.top_picks([a, b], {"top_picks": {"count": 2}})], ["B", "A"])
+
+    def test_duration_text(self):
+        self.assertEqual(sj.duration_text(38.4), "38 s")
+        self.assertEqual(sj.duration_text(252), "4 min 12 s")
+        self.assertEqual(sj.duration_text(60), "1 min 0 s")
 
 
 class Contacts(unittest.TestCase):
