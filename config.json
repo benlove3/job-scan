@@ -23,7 +23,7 @@
  ],
  "himalayas_max_pages_per_query": 40,
  "himalayas_delay_seconds": 1.2,
- "max_discovery_probes": 40,
+ "max_discovery_probes": 60,
  "himalayas_filter": {
   "min_pay_top": 130000,
   "title_allow": "technical account manager|customer success engineer|\\b(sales|solutions?|pre-?sales|customer|implementation|integration|partner) engineer|\\b(solutions?|implementation|technical) consultant|solutions integration engineer",
