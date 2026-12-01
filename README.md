@@ -34,9 +34,13 @@ python3 -I scan_jobs.py --serve          # serve the existing report without sca
 python3 -I scan_jobs.py --open           # real run, open report.html directly (read-only)
 ```
 
-When run in a terminal, a status line shows which step is running (job boards, Himalayas search and page, other sources, filtering) with counts and elapsed time.
+When run in a terminal, a status line shows progress with counts and elapsed time. The report header shows when the scan ran and how long it took.
 
-Settings (pay floors, title rules, keywords, Himalayas queries, top-picks count) are in `config.json`.
+All sources are fetched at the same time, since they're different servers: company boards (`board_workers` at once, default 12), Himalayas, Remote OK and Remotive.
+
+Himalayas paces itself to its published limits for API-key holders: 60 requests a minute and 10,000 a day (https://himalayas.app/api). By default it uses `himalayas_requests_per_minute` (50), and responses served from Himalayas' cache don't count. If Himalayas returns a short `Retry-After`, the scan waits that long. If the wait is long (the daily allowance is used up), it skips Himalayas for that run. Without a key it pauses `himalayas_delay_seconds` between requests, because those limits aren't published. Greenhouse, Lever and Ashby don't publish a limit for reading job listings.
+
+Settings (pay floors, title rules, keywords, Himalayas queries, top-picks count, pacing) are in `config.json`.
 
 ## Report
 

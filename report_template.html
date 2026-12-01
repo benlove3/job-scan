@@ -451,6 +451,7 @@ function render() {
   out.push(`<details id="hidden-box"${S.hiddenOpen ? " open" : ""}><summary>🙈 Hidden (${hid.length})</summary>` +
     table(sorted(hid), { empty: "No hidden roles." }) + `</details>`);
 
+  if ((DATA.notes || []).length) out.push(`<details><summary>Job board changes (${DATA.notes.length})</summary><ul class="meta">${DATA.notes.map(e => `<li>${esc(e)}</li>`).join("")}</ul></details>`);
   if (DATA.errors.length) out.push(`<details><summary>Errors (${DATA.errors.length})</summary><ul class="meta">${DATA.errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul></details>`);
 
   $("app").innerHTML = out.join("\n");
@@ -595,7 +596,7 @@ function wireEvents() {
 async function init() {
   if (!DATA) { $("app").textContent = "No scan data in this file."; return; }
   DATA.roles.forEach(r => { BY_KEY[r.key] = r; SCAN_KEYS.add(r.key); });
-  $("meta").innerHTML = `Scanned ${esc(DATA.scanned)}. ${esc(DATA.filters)} ${esc(DATA.checked)}`;
+  $("meta").innerHTML = `Scanned ${esc(DATA.scanned)}${DATA.took ? ` (took ${esc(DATA.took)})` : ""}. ${esc(DATA.filters)} ${esc(DATA.checked)}`;
   readHash();
   if (location.protocol.startsWith("http")) {
     try {

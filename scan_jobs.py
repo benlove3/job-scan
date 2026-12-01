@@ -701,21 +701,37 @@ class NotFound(Exception):
 
 
 class RateLimited(Exception):
-    pass
+    def __init__(self, url, retry_after=None, details=""):
+        super().__init__(url)
+        self.retry_after = retry_after  # seconds, when the server says (Himalayas does with an API key)
+        self.details = details          # Retry-After / X-RateLimit-* headers, for the error message
 
 
-def get_json(url, headers=None, tries=4, fail_on_429=False):
+def _retry_after(e):
+    try:
+        return int(e.headers.get("Retry-After"))
+    except (TypeError, ValueError):
+        return None
+
+
+def get_json(url, headers=None, tries=4, fail_on_429=False, meta=None):
+    """Fetch and parse JSON, retrying on network errors and 5xx. If `meta` is a dict, it gets
+    meta['cached'] = True when a CDN served the response from its cache (Himalayas doesn't count those)."""
     delay = 5
     for attempt in range(tries):
         try:
             req = urllib.request.Request(url, headers={**UA, **(headers or {})})
             with urllib.request.urlopen(req, timeout=60) as r:
+                if meta is not None:
+                    meta["cached"] = (r.headers.get("cf-cache-status") or "").upper() == "HIT"
                 return json.load(r)
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 raise NotFound(url)
             if e.code == 429 and fail_on_429:
-                raise RateLimited(url)
+                details = ", ".join(f"{k}: {v}" for k, v in e.headers.items()
+                                    if k.lower() == "retry-after" or k.lower().startswith("x-ratelimit"))
+                raise RateLimited(url, _retry_after(e), details)
             if e.code == 429 or e.code >= 500:
                 wait = int(e.headers.get("Retry-After") or delay) if e.code == 429 else delay
                 time.sleep(min(wait, 120))
@@ -798,26 +814,88 @@ def src_lever(slug):
 ATS = {"greenhouse": src_greenhouse, "ashby": src_ashby, "lever": src_lever}
 
 
-def src_himalayas(cfg, stats):
+class Pacer:
+    """Keeps requests under a per-minute allowance (Himalayas with a key: 60/min, 10,000/day, per
+    himalayas.app/api). The docs say responses from their cache don't count, so those are free until the
+    first 429; after that (`strict`) every request counts. Without an API key the limits aren't published,
+    so it falls back to a fixed pause between requests."""
+
+    def __init__(self, per_minute=None, fixed_delay=0.0, clock=time.monotonic, sleep=time.sleep):
+        self.per_minute, self.fixed_delay, self.clock, self.sleep = per_minute, fixed_delay, clock, sleep
+        self.recent = []  # times of counted requests in the last 60 s
+        self.first = True
+        self.strict = False
+
+    def wait(self):
+        if not self.per_minute:
+            if not self.first:
+                self.sleep(self.fixed_delay)
+            self.first = False
+            return
+        now = self.clock()
+        self.recent = [t for t in self.recent if now - t < 60]
+        if len(self.recent) >= self.per_minute:
+            self.sleep(60 - (now - self.recent[0]) + 0.05)
+
+    def record(self, cached=False):
+        if self.per_minute and (self.strict or not cached):
+            self.recent.append(self.clock())
+
+
+def src_himalayas(cfg, stats, status=None, pacer=None, fetch=None):
+    """Search Himalayas. `status` (a dict) receives live counts when this runs alongside other fetches;
+    without it, progress goes straight to the terminal."""
     out, discovered = [], set()
     key = himalayas_key(cfg)
     headers = {"Authorization": f"Bearer {key}"} if key else {}
+    if pacer is None:
+        pacer = (Pacer(per_minute=cfg.get("himalayas_requests_per_minute", 50)) if key
+                 else Pacer(fixed_delay=cfg["himalayas_delay_seconds"]))
+    fetch = fetch or get_json
     queries = cfg["himalayas_queries"]
+    pages_done = 0
     for qi, q in enumerate(queries, 1):
         for page in range(1, cfg["himalayas_max_pages_per_query"] + 1):
-            progress(f"Himalayas: search {qi}/{len(queries)} '{q}', page {page} — {len(out):,} postings so far")
+            msg = f"search {qi}/{len(queries)} '{q}', page {page} — {len(out):,} postings so far"
+            if status is None:
+                progress("Himalayas: " + msg)
+            else:
+                status.update(msg=msg, pages=pages_done, postings=len(out))
             url = "https://himalayas.app/jobs/api/search?" + urllib.parse.urlencode({"q": q, "country": "US", "page": page})
-            try:
-                d = get_json(url, headers, fail_on_429=True)
-            except RateLimited:
-                # Out of Himalayas allowance: skip it for this run rather than waiting for hours.
-                stats["errors"].append(f"Himalayas rate limit reached at '{q}' page {page}; skipped the rest of "
-                                       f"Himalayas this run ({len(out)} jobs collected). A free API key raises the limit.")
-                stats["himalayas_limited"] = True
-                return out
-            except Exception as e:
-                stats["errors"].append(f"himalayas '{q}' p{page}: {e}")
+            d = None
+            for attempt in range(3):
+                pacer.wait()
+                meta = {}
+                try:
+                    d = fetch(url, headers, fail_on_429=True, meta=meta)
+                    pacer.record(meta.get("cached", False))
+                    break
+                except RateLimited as e:
+                    pacer.record()
+                    pacer.strict = True
+                    # A short (or missing) Retry-After means the per-minute allowance: wait it out and slow down.
+                    # A long one means the daily allowance is used up: skip Himalayas this run rather than wait hours.
+                    wait = 61 if e.retry_after is None else e.retry_after + 1
+                    if key and wait <= 91 and attempt < 2:
+                        msg = f"rate limit: waiting {wait}s"
+                        if status is None:
+                            progress("Himalayas: " + msg)
+                        else:
+                            status.update(msg=msg)
+                        pacer.sleep(wait)
+                        continue
+                    stats["errors"].append(f"Himalayas rate limit reached at '{q}' page {page}; skipped the rest of "
+                                           f"Himalayas this run ({len(out)} jobs collected)."
+                                           + (f" Server said: {e.details}." if e.details else "")
+                                           + ("" if key else " A free API key raises the limit."))
+                    stats["himalayas_limited"] = True
+                    return out
+                except Exception as e:
+                    stats["errors"].append(f"himalayas '{q}' p{page}: {e}")
+                    break
+            if d is None:
                 break
+            pages_done += 1
             jobs = d.get("jobs") or []
             if not jobs:
                 break
@@ -835,7 +913,8 @@ def src_himalayas(cfg, stats):
                                 remote=True, restrictions=j.get("locationRestrictions") or [], description=desc,
                                 pay_max=pay, url=j.get("applicationLink", ""), source="Himalayas",
                                 company_slug=j.get("companySlug"), posted=to_date(j.get("pubDate"))))
-            time.sleep(cfg["himalayas_delay_seconds"])
+    if status is not None:
+        status.update(msg="done", pages=pages_done, postings=len(out))
     return out
 
 
@@ -922,6 +1001,80 @@ def validate(data, slugs, label="Checking company job boards"):
             if err:
                 continue  # network trouble: leave unchecked, try again next time
             data["boards"][slug] = {"ats": res[0], "checked": date.today().isoformat(), "jobs": res[1]}
+
+def fetch_all(boards, stats):
+    """Fetch every source at once: they're different servers, so the slow ones (Himalayas paces itself to
+    its per-minute allowance; a few Greenhouse boards take 30 s+) overlap instead of adding up.
+    Returns (all jobs, Himalayas jobs). Jobs keep the old order (boards, Himalayas, Remote OK, Remotive),
+    so duplicates still resolve in favor of a company's own board."""
+    board_jobs, hstatus = [], {"msg": "starting", "pages": 0, "postings": 0}
+    bstate = {"done": 0, "postings": 0}
+
+    def fetch_board(b):
+        slug, ats = b
+        try:
+            return slug, ATS[ats](slug), None
+        except NotFound:
+            return slug, [], NotFound
+        except Exception as e:
+            return slug, [], str(e)[:100]
+
+    def show(done=False):
+        progress(f"Boards {bstate['done']}/{len(boards)} ({bstate['postings']:,} postings) · "
+                 f"Himalayas {hstatus['pages']} pages ({hstatus['postings']:,}) · "
+                 f"Remote OK/Remotive {'done' if others.done() else '…'}", done=done)
+
+    with ThreadPoolExecutor(3) as side:
+        hfut = side.submit(src_himalayas, CFG, stats, hstatus)
+        others = side.submit(lambda: (src_remoteok(stats), src_remotive(stats)))
+        with ThreadPoolExecutor(CFG.get("board_workers", 12)) as ex:
+            for slug, js, err in ex.map(fetch_board, boards):
+                if err is NotFound:  # board removed or moved to another system; main() re-checks it
+                    stats.setdefault("gone_boards", []).append(slug)
+                elif err:
+                    stats["errors"].append(f"{slug}: {err}")
+                else:
+                    stats["boards_ok"] += 1
+                    board_jobs.extend(js)
+                bstate["done"] += 1
+                bstate["postings"] = len(board_jobs)
+                show()
+        while not (hfut.done() and others.done()):
+            show()
+            time.sleep(0.5)
+        show(done=True)
+        hima = hfut.result()
+        remoteok, remotive = others.result()
+    if stats.get("himalayas_limited"):
+        progress(f"Himalayas stopped early (rate limit) after {len(hima):,} postings", done=True)
+    return board_jobs + hima + remoteok + remotive, hima
+
+def recheck_gone_boards(data, stats):
+    """A board that answered 404 has usually moved (e.g. Lever -> Ashby). Probe all three systems again,
+    fetch from the new one, and record the result in companies.json; if it's gone everywhere, stop fetching it."""
+    gone = stats.get("gone_boards") or []
+    if not gone:
+        return []
+    old = {s: data["boards"][s].get("ats") for s in gone}
+    validate(data, gone, "Re-checking job boards that moved")
+    jobs = []
+    for s in gone:
+        new = data["boards"][s].get("ats")
+        if new and new != old[s]:
+            try:
+                jobs.extend(ATS[new](s))
+                stats["boards_ok"] += 1
+                stats.setdefault("notes", []).append(f"{s}: job board moved from {old[s]} to {new}")
+                continue
+            except Exception as e:
+                stats["errors"].append(f"{s}: moved to {new}, but fetching it failed: {str(e)[:80]}")
+                continue
+        if not data["boards"][s].get("checked") or new == old[s]:
+            stats["errors"].append(f"{s}: {old[s]} board not found; will try again next run")
+        else:
+            stats.setdefault("notes", []).append(f"{s}: no job board on Greenhouse, Lever or Ashby any more; "
+                                                 "removed from the scan")
+    return jobs
 
 # ---------------------------------------------------------------- main
 
@@ -1182,6 +1335,12 @@ def role_record(j, sections):
             "contacts": contacts_from_text(j.get("description"))}
 
 
+def duration_text(seconds):
+    """'4 min 12 s', or '38 s' for short runs."""
+    s = int(round(seconds))
+    return f"{s // 60} min {s % 60} s" if s >= 60 else f"{s} s"
+
+
 def report_data(new, current, nopay, stats, samsara=(), samsara_new=()):
     """Everything the interactive page needs, as one JSON-able dict."""
     roles = {}
@@ -1201,6 +1360,7 @@ def report_data(new, current, nopay, stats, samsara=(), samsara_new=()):
     cfg_tp = CONFIG_DEFAULTS.get("top_picks") or {}
     return {
         "scanned": f"{datetime.now():%Y-%m-%d %H:%M}",
+        "took": duration_text(time.time() - _T0),
         "today": date.today().isoformat(),
         "filters": (f"Remote and open to Denver, CO; top of pay range ≥ ${CFG['min_pay_top']:,}; no individual quota; "
                     f"no required drug test or government clearance ({len(SCREEN_DROPS['drug test'])} and "
@@ -1214,6 +1374,7 @@ def report_data(new, current, nopay, stats, samsara=(), samsara_new=()):
         "defaults": {"top_count": cfg_tp.get("count", 8), "max_per_company": cfg_tp.get("max_per_company", 2),
                      "followup_days": 7},
         "errors": stats["errors"][:30],
+        "notes": stats.get("notes", []),
         "roles": list(roles.values()),
     }
 
@@ -1351,31 +1512,8 @@ def main():
         cached = json.loads(Path(cache).read_text())
         return finish(cached["jobs"], cached["hima"], cached["stats"], boards, data, dry, quiet)
 
-    def fetch(b):
-        slug, ats = b
-        try:
-            return slug, ATS[ats](slug), None
-        except Exception as e:
-            return slug, [], str(e)[:100]
-    with ThreadPoolExecutor(6) as ex:
-        for i, (slug, js, err) in enumerate(ex.map(fetch, boards), 1):
-            if err:
-                stats["errors"].append(f"{slug}: {err}")
-            else:
-                stats["boards_ok"] += 1
-                jobs.extend(js)
-            progress(f"Company job boards: {i}/{len(boards)} — {len(jobs):,} postings, {len(stats['errors'])} errors",
-                     done=i == len(boards))
-
-    hima = src_himalayas(CFG, stats)
-    progress(f"Himalayas: {len(hima):,} postings" + (" (stopped early: rate limit)" if stats.get("himalayas_limited") else ""),
-             done=True)
-    jobs.extend(hima)
-    progress("Remote OK…")
-    jobs.extend(src_remoteok(stats))
-    progress("Remotive…")
-    jobs.extend(src_remotive(stats))
-    progress(f"Remote OK and Remotive done — {len(jobs):,} postings total", done=True)
+    jobs, hima = fetch_all(boards, stats)
+    jobs.extend(recheck_gone_boards(data, stats))
     stats["jobs_seen"] = len(jobs)
 
     # Discover new company boards from Himalayas companies with relevant titles.
@@ -1501,6 +1639,10 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
                f"dropped {len(SCREEN_DROPS['drug test'])} for drug tests, "
                f"{len(SCREEN_DROPS['government clearance'])} for government clearances")
     progress("Done.", done=True)
+    for n in stats.get("notes", []):
+        print("NOTE", n)
+        if not dry:
+            log("NOTE " + n)
     if dry:
         print(summary)
         print("== TOP PICKS ==")
