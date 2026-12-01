@@ -589,7 +589,7 @@ SKILL_GAPS = {
     "data engineering": r"\b(spark|databricks|snowflake|airflow|dbt|kafka|data warehous\w+|etl)\b",
     "ML engineering": r"\b(pytorch|tensorflow|mlops|model training|fine-tuning models?)\b",
     "object storage / S3": r"\b(object storage|s3 api|amazon s3|s3-compatible)\b",
-    "cybersecurity / Zero Trust": r"\b(zero trust|cybersecurity domain\security archetecture)\b"
+    "cybersecurity / Zero Trust": r"\b(zero trust|cybersecurity domain|security architecture)\b",
 }
 SKILL_GAP_RES = {name: re.compile(rx, re.I) for name, rx in SKILL_GAPS.items()}
 # A catalog term only counts when its sentence asks for experience with it, not when the posting merely
