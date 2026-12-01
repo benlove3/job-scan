@@ -995,7 +995,7 @@ def validate(data, slugs, label="Checking company job boards"):
             return slug, probe(slug), None
         except Exception as e:
             return slug, None, str(e)[:80]
-    with ThreadPoolExecutor(8) as ex:
+    with ThreadPoolExecutor(16) as ex:  # mostly waiting on "not found" replies, so more at once is faster
         for i, (slug, res, err) in enumerate(ex.map(one, slugs), 1):
             progress(f"{label}: {i}/{len(slugs)}", done=i == len(slugs))
             if err:
@@ -1075,6 +1075,78 @@ def recheck_gone_boards(data, stats):
             stats.setdefault("notes", []).append(f"{s}: no job board on Greenhouse, Lever or Ashby any more; "
                                                  "removed from the scan")
     return jobs
+
+COMPANY_SUFFIX_RE = re.compile(r"[,.]?\s+(inc|llc|ltd|limited|corp|corporation|co|gmbh|plc|pbc)\.?$", re.I)
+
+
+def slug_guesses(name):
+    """Likely job-board names for a company name: 'Acme Health, Inc.' -> ['acmehealth', 'acme-health'].
+    Greenhouse usually joins words; Lever and Ashby often use hyphens."""
+    base = COMPANY_SUFFIX_RE.sub("", (name or "").strip()).lower().replace("&", "and")
+    words = re.findall(r"[a-z0-9]+", base)
+    if not words or len("".join(words)) < 3:
+        return []
+    out = ["".join(words)]
+    if len(words) > 1:
+        out.append("-".join(words))
+    return out
+
+
+def stale_no_board(data, today, days, limit):
+    """Companies marked 'no board' whose last check is at least `days` old, oldest first. Companies switch
+    job systems, so these get re-probed now and then."""
+    cutoff = (today - timedelta(days=days)).isoformat()
+    stale = [(v.get("checked") or "", s) for s, v in data["boards"].items()
+             if not v.get("ats") and (v.get("checked") or "") <= cutoff]
+    return [s for _, s in sorted(stale)][:limit]
+
+
+def discovery_candidates(jobs, known, limit):
+    """New company boards to try, from aggregator postings with relevant titles: Himalayas gives a company
+    slug; Remote OK and Remotive only give a name, so guess the board name from it."""
+    per_source = {"Himalayas": [], "Remote OK": [], "Remotive": []}
+    seen = set(known)
+    for j in jobs:
+        if j.get("source") not in per_source or not title_ok(j["title"]):
+            continue
+        guesses = [j["company_slug"]] if j.get("company_slug") else slug_guesses(j.get("company"))
+        new = [s for s in guesses if s and s not in seen]
+        if new:
+            seen.update(new)
+            per_source[j["source"]].append(new)   # a company's guesses stay together
+    # Take turns between sources so Himalayas (the biggest) doesn't use up every slot.
+    cand, queues = [], [q for q in per_source.values() if q]
+    while queues and len(cand) < limit:
+        for q in list(queues):
+            cand.extend(q.pop(0))
+            if not q:
+                queues.remove(q)
+    return cand[:limit]
+
+
+def discover_boards(data, jobs, stats, today=None):
+    """Probe new companies (from aggregator postings) and re-check old 'no board' entries in one pass, then
+    fetch any boards found. Returns the new jobs."""
+    today = today or date.today()
+    stale = stale_no_board(data, today, CFG.get("recheck_no_board_days", 30), CFG.get("recheck_per_run", 25))
+    cand = discovery_candidates(jobs, set(data["boards"]), CFG["max_discovery_probes"])
+    probe_list = cand + stale
+    if not probe_list:
+        return []
+    validate(data, probe_list, "Looking for new job boards")
+    found = []
+    for s in probe_list:
+        ats = data["boards"].get(s, {}).get("ats")
+        if not ats:
+            continue
+        try:
+            found.extend(ATS[ats](s))
+        except Exception as e:
+            stats["errors"].append(f"{s}: {e}")
+            continue
+        if s in stale:
+            stats.setdefault("notes", []).append(f"{s}: now has a {ats} job board (added to the scan)")
+    return found
 
 # ---------------------------------------------------------------- main
 
@@ -1516,23 +1588,7 @@ def main():
     jobs.extend(recheck_gone_boards(data, stats))
     stats["jobs_seen"] = len(jobs)
 
-    # Discover new company boards from Himalayas companies with relevant titles.
-    known = set(data["boards"])
-    cand = []
-    for j in hima:
-        s = j.get("company_slug")
-        if s and s not in known and title_ok(j["title"]) and s not in cand:
-            cand.append(s)
-    cand = cand[:CFG["max_discovery_probes"]]
-    if cand:
-        validate(data, cand, "Looking for job boards of new companies")
-        for s in cand:
-            v = data["boards"].get(s, {})
-            if v.get("ats"):
-                try:
-                    jobs.extend(ATS[v["ats"]](s))
-                except Exception as e:
-                    stats["errors"].append(f"{s}: {e}")
+    jobs.extend(discover_boards(data, jobs, stats))
     if cache:
         Path(cache).write_text(json.dumps({"jobs": jobs, "hima": hima, "stats": stats}))
     return finish(jobs, hima, stats, boards, data, dry, quiet)

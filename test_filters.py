@@ -487,6 +487,54 @@ class BoardRecheck(unittest.TestCase):
         self.assertEqual(len(stats["errors"]), 2)
 
 
+class Discovery(unittest.TestCase):
+    def setUp(self):
+        self.saved = (sj.validate, sj.ATS, sj.CFG)
+
+    def tearDown(self):
+        sj.validate, sj.ATS, sj.CFG = self.saved
+
+    def test_slug_guesses(self):
+        self.assertEqual(sj.slug_guesses("Secure Code Warrior"), ["securecodewarrior", "secure-code-warrior"])
+        self.assertEqual(sj.slug_guesses("Acme Health, Inc."), ["acmehealth", "acme-health"])
+        self.assertEqual(sj.slug_guesses("Ethena"), ["ethena"])
+        self.assertEqual(sj.slug_guesses("AT&T"), ["atandt"])
+        self.assertEqual(sj.slug_guesses("X"), [])
+
+    def test_sources_take_turns_and_known_companies_are_skipped(self):
+        jobs = ([{"source": "Himalayas", "title": "Sales Engineer", "company_slug": f"h{i}"} for i in range(5)]
+                + [{"source": "Remote OK", "title": "Solutions Engineer", "company": "Rok Labs"},
+                   {"source": "Remotive", "title": "Technical Account Manager", "company": "Known"},
+                   {"source": "Remote OK", "title": "Marketing Manager", "company": "Wrong Role"}])
+        cand = sj.discovery_candidates(jobs, {"known", "h1"}, 4)
+        self.assertEqual(cand, ["h0", "roklabs", "rok-labs", "h2"])
+
+    def test_stale_no_board_entries_are_rechecked_oldest_first(self):
+        from datetime import date
+        data = {"boards": {"a": {"ats": None, "checked": "2026-10-01"}, "b": {"ats": None, "checked": "2026-09-01"},
+                           "c": {"ats": None, "checked": "2026-11-20"}, "d": {"ats": "lever", "checked": "2026-01-01"}}}
+        self.assertEqual(sj.stale_no_board(data, date(2026, 11, 30), 30, 25), ["b", "a"])
+        self.assertEqual(sj.stale_no_board(data, date(2026, 11, 30), 30, 1), ["b"])
+
+    def test_discover_boards_fetches_found_boards_and_notes_rechecked_ones(self):
+        from datetime import date
+        sj.CFG = {"max_discovery_probes": 10, "recheck_no_board_days": 30, "recheck_per_run": 5}
+        data = {"boards": {"oldco": {"ats": None, "checked": "2026-09-01"}}}
+
+        def fake_validate(data, slugs, label=""):
+            for s in slugs:
+                data["boards"][s] = {"ats": "lever" if s in ("oldco", "newco") else None, "checked": "2026-11-30"}
+        sj.validate = fake_validate
+        sj.ATS = {"lever": lambda s: [{"company": s}]}
+        jobs = [{"source": "Himalayas", "title": "Sales Engineer", "company_slug": "newco"},
+                {"source": "Himalayas", "title": "Sales Engineer", "company_slug": "nobody"}]
+        stats = {"errors": [], "boards_ok": 0}
+        found = sj.discover_boards(data, jobs, stats, today=date(2026, 11, 30))
+        self.assertEqual(sorted(j["company"] for j in found), ["newco", "oldco"])
+        self.assertEqual(stats["notes"], ["oldco: now has a lever job board (added to the scan)"])
+        self.assertEqual(stats["boards_ok"], 0)
+
+
 class FetchAll(unittest.TestCase):
     def test_sources_run_at_the_same_time_and_keep_board_first_order(self):
         import threading

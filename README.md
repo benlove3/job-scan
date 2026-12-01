@@ -40,6 +40,8 @@ All sources are fetched at the same time, since they're different servers: compa
 
 Himalayas paces itself to its published limits for API-key holders: 60 requests a minute and 10,000 a day (https://himalayas.app/api). By default it uses `himalayas_requests_per_minute` (50), and responses served from Himalayas' cache don't count. If Himalayas returns a short `Retry-After`, the scan waits that long. If the wait is long (the daily allowance is used up), it skips Himalayas for that run. Without a key it pauses `himalayas_delay_seconds` between requests, because those limits aren't published. Greenhouse, Lever and Ashby don't publish a limit for reading job listings.
 
+Finding companies: the scan checks each company on the seed list (`companies_seed.json`) against Greenhouse, Lever and Ashby. On every run it also probes up to `max_discovery_probes` new companies taken from relevant aggregator postings. Himalayas gives a company slug; for Remote OK and Remotive the board name is guessed from the company name. Companies marked "no board" are re-checked once their last check is `recheck_no_board_days` old (default 30), up to `recheck_per_run` (default 25) per run, because companies switch job systems. A board that starts returning "not found" is re-checked in the same run.
+
 Settings (pay floors, title rules, keywords, Himalayas queries, top-picks count, pacing) are in `config.json`.
 
 ## Report
