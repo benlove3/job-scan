@@ -11,7 +11,7 @@ assert(m, "PURE block not found in report_template.html");
 const ctx = {};
 vm.createContext(ctx);
 vm.runInContext(m[1] + "\n;Object.assign(this, {STATUS_LABELS, weightedScore, normCompany, rankTop, daysBetween, addDays, " +
-                "dueLabel, sourceName, roleMatches, sortRoles, searchLinks, claudePrompt, followupEmail});", ctx);
+                "dueLabel, sourceName, roleMatches, SORT_COLS, sortBy, nextSort, searchLinks, claudePrompt, followupEmail});", ctx);
 const P = ctx;
 
 const arr = a => Array.from(a);  // arrays made in the vm sandbox have a different prototype
@@ -75,13 +75,56 @@ test("filters: search, status, company, source, new, pay", () => {
   assert(!P.roleMatches({ ...r, sections: ["match"] }, {}, f({ newOnly: true })));
 });
 
-test("sorting", () => {
-  const a = role("B", "x", { role: { pts: 1 } }, 200000, { posted: "2026-11-01" });
-  const b = role("a", "y", { role: { pts: 3 } }, 100000, { posted: "2026-11-20" });
-  assert.deepStrictEqual(arr(P.sortRoles([b, a], "pay", {}).map(r => r.company)), ["B", "a"]);
-  assert.deepStrictEqual(arr(P.sortRoles([a, b], "score", {}).map(r => r.company)), ["a", "B"]);
-  assert.deepStrictEqual(arr(P.sortRoles([a, b], "newest", {}).map(r => r.company)), ["a", "B"]);
-  assert.deepStrictEqual(arr(P.sortRoles([a, b], "company", {}).map(r => r.company)), ["a", "B"]);
+const STATUSES = ["", "interested", "applied", "interviewing", "offer", "rejected", "withdrawn"];
+const sctx = (recs = {}, extra = {}) => ({ weights: {}, rec: k => recs[k] || {}, statuses: STATUSES, ...extra });
+const by = (list, col, dir, c = sctx()) => arr(P.sortBy(list, col, dir, c).map(r => r.company));
+
+test("sort by company, A→Z ignoring case, and Z→A", () => {
+  const list = [role("zebra", "x", {}), role("Acme", "x", {}), role("beta", "x", {})];
+  assert.deepStrictEqual(by(list, "company", "asc"), ["Acme", "beta", "zebra"]);
+  assert.deepStrictEqual(by(list, "company", "desc"), ["zebra", "beta", "Acme"]);
+});
+
+test("sort by pay, score and listed date; blanks always last", () => {
+  const a = role("A", "x", { role: { pts: 1 } }, 200000, { posted: "2026-11-01" });
+  const b = role("B", "y", { role: { pts: 3 } }, 100000, { first_seen: "2026-11-20" });
+  const n = role("N", "z", { role: { pts: 2 } }, null);
+  assert.deepStrictEqual(by([n, b, a], "pay", "desc"), ["A", "B", "N"]);
+  assert.deepStrictEqual(by([n, b, a], "pay", "asc"), ["B", "A", "N"]);     // no pay stays at the bottom
+  assert.deepStrictEqual(by([a, n, b], "score", "desc"), ["B", "N", "A"]);
+  assert.deepStrictEqual(by([a, n, b], "listed", "desc"), ["B", "A", "N"]); // posted, else first seen
+  assert.deepStrictEqual(by([a, b], "score", "desc", sctx({}, { weights: { role: -1 } })), ["A", "B"]); // uses weights
+});
+
+test("text columns: numbers inside text sort naturally; ties go to best score", () => {
+  const list = [role("A", "Engineer 10", {}), role("B", "Engineer 9", {}), role("C", "engineer 9", { role: { pts: 5 } })];
+  assert.deepStrictEqual(by(list, "title", "asc"), ["C", "B", "A"]);
+});
+
+test("status sorts in pipeline order, then most recent change; untracked last", () => {
+  const recs = { "a|x": { status: "offer", status_date: "2026-11-01" }, "b|x": { status: "applied", status_date: "2026-11-02" },
+                 "c|x": { status: "applied", status_date: "2026-11-05" } };
+  const list = [role("A", "x", {}), role("B", "x", {}), role("C", "x", {}), role("D", "x", {})];
+  assert.deepStrictEqual(by(list, "status", "asc", sctx(recs)), ["C", "B", "A", "D"]);
+  assert.deepStrictEqual(by(list, "followup", "asc", sctx(recs)), ["A", "B", "C", "D"]);   // nobody has one: original order kept
+});
+
+test("notes and source columns", () => {
+  const list = [role("A", "x", {}, 1, { flags: ["travel up to 25%"], source: "Lever (a)" }),
+                role("B", "x", {}, 1, { flags: [], source: "Ashby (b)", samsara_flags: ["Atlanta only"] })];
+  assert.deepStrictEqual(by(list, "notes", "asc"), ["A", "B"]);
+  assert.deepStrictEqual(by(list, "notes", "asc", sctx({}, { samsara: true })), ["B", "A"]);
+  assert.deepStrictEqual(by(list, "source", "asc"), ["B", "A"]);
+});
+
+test("header clicks: first direction, reverse, then back to the section default", () => {
+  assert.deepStrictEqual(arr(P.nextSort(["pay", "desc"], "company", ["pay", "desc"])), ["company", "asc"]);
+  assert.deepStrictEqual(arr(P.nextSort(["company", "asc"], "company", ["pay", "desc"])), ["company", "desc"]);
+  assert.deepStrictEqual(arr(P.nextSort(["company", "desc"], "company", ["pay", "desc"])), ["pay", "desc"]);
+  assert.deepStrictEqual(arr(P.nextSort(["pay", "desc"], "pay", ["pay", "desc"])), ["pay", "asc"]);
+  assert.strictEqual(P.nextSort(["pay", "asc"], "pay", null), null);           // Top picks: back to ranked order
+  assert.deepStrictEqual(arr(P.nextSort(null, "listed", null)), ["listed", "desc"]);
+  for (const k of Object.keys(P.SORT_COLS)) assert(P.SORT_COLS[k].label, k);
 });
 
 test("contact helpers build safe, specific links and drafts", () => {

@@ -54,7 +54,8 @@ With `--serve`, the report opens at `http://127.0.0.1:8765/` (local only; Ctrl+C
 - **Follow-ups:** marking a role Applied starts a countdown (7 days by default, adjustable in Settings). Due follow-ups show at the top of the page and trigger a desktop notification on the next scan. **Find contacts** shows any recruiter name or email in the posting, search links to check yourself, a copyable research request for Claude, and a follow-up email draft. Nothing scrapes LinkedIn or people-search sites.
 - **Notes** on each role, saved automatically.
 - **Hide** roles you don't want: they leave every section and stop triggering alerts (unhide them from the Hidden section).
-- **Filter and search** by text, status, company and source; new-only and has-pay toggles; sort by pay, score, listing age or company. Filters are kept in the page address, so a filtered view can be bookmarked.
+- **Filter and search** by text, status, company and source; new-only and has-pay toggles. Filters are kept in the page address, so a filtered view can be bookmarked.
+- **Sort any table by clicking a column header** (role, company, location, pay, listed date, score, notes, source, status, and the dates in Follow-ups and My applications). Click again to reverse, and a third time to return to that table's default order. Each table sorts on its own, blanks always go last, and ties go to the higher score. Sorts are kept in the page address too.
 - **Ranking panel:** a 0×–3× slider for each part of the score. Top picks re-rank instantly, and the next scan uses the same weights.
 - **Dark mode** toggle (follows the system setting until you choose).
 
