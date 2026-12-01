@@ -649,6 +649,71 @@ class ScoreParts(unittest.TestCase):
         self.assertEqual(sj.duration_text(60), "1 min 0 s")
 
 
+class SkillGaps(unittest.TestCase):
+    CFG = {"top_picks": {"gaps": {"required_penalty": -3, "preferred_penalty": -1, "max_penalty": -9}}}
+    STRETCH = ("Requirements\nHands-on experience running production observability platforms such as Datadog, Splunk, "
+               "or Grafana.\nNice to have\nFamiliarity with Kubernetes and AWS.")
+
+    def test_required_vs_nice_to_have(self):
+        self.assertEqual(sj.skill_gaps(self.STRETCH),
+                         {"observability tools": "required", "Kubernetes / containers": "preferred"})
+        pts, why = sj.skill_gap_points(self.STRETCH, self.CFG)
+        self.assertEqual(pts, -4)
+        self.assertEqual(why, "stretch: asks for observability tools; nice-to-have: Kubernetes / containers")
+
+    def test_preferred_qualifications_heading(self):
+        # Both heading patterns end at the same spot in "Preferred Qualifications"; it's still a Preferred heading.
+        d = "Preferred Qualifications\nExperience with Terraform."
+        self.assertEqual(sj.skill_gaps(d), {"infrastructure as code": "preferred"})
+
+    def test_mentions_without_an_experience_ask(self):
+        for d in ["Snowflake is the AI Data Cloud.", "You'll help customers adopt Kubernetes.",
+                  "You will also commit to learning Ansible Automation, if not already proficient."]:
+            self.assertEqual(sj.skill_gaps(d), {}, d)
+        own = "You combine deep technical expertise to position Databricks as the foundation of their data strategy."
+        self.assertEqual(sj.skill_gaps(own, company="Databricks"), {})
+        self.assertIn("data engineering", sj.skill_gaps(own, company="Acme"))
+
+    def test_either_or_lists_the_user_meets(self):
+        for d in ["Experience with at least one scripting language, such as Python, JavaScript, or Java.",
+                  "Working knowledge of SQL, data warehousing, or BI tools (Tableau, Looker)."]:
+            self.assertEqual(sj.skill_gaps(d), {}, d)
+        self.assertEqual(sj.skill_gaps("Experience with JavaScript and React.js."), {"JavaScript / TypeScript": "required"})
+        self.assertEqual(sj.skill_gaps("Experience with Java and C#."), {"Java / C# / Go / C++": "required"})
+        self.assertEqual(sj.skill_gaps("Experience with JavaScript."), {"JavaScript / TypeScript": "required"})
+
+    def test_technical_degree(self):
+        self.assertEqual(sj.skill_gaps("You hold a BS in Computer Science or a closely related field."),
+                         {"technical degree": "required"})
+        for d in ["Bachelor's degree in Computer Science or equivalent experience.",
+                  "Bachelor's degree in computer science, engineering, finance, business, or a related field."]:
+            self.assertEqual(sj.skill_gaps(d), {}, d)
+
+    def test_years_of_presales(self):
+        self.assertEqual(sj.skill_gaps("5+ years of experience as a Sales Engineer in healthcare technology."),
+                         {"years of pre-sales experience": "required"})
+        for d in ["2+ years experience working with customers in a pre-sales, customer success, or support capacity.",
+                  "4+ years in a customer-facing technical role: solutions engineering, sales engineering, implementation."]:
+            self.assertEqual(sj.skill_gaps(d), {}, d)
+
+    def test_penalty_is_capped(self):
+        d = ("Requirements: experience with Datadog. Experience with Kubernetes. Experience with Terraform. "
+             "Experience with Kafka. Experience with BGP.")
+        self.assertEqual(len(sj.skill_gaps(d)), 5)
+        self.assertEqual(sj.skill_gap_points(d, self.CFG)[0], -9)
+
+    def test_stretch_ranks_below_a_fit(self):
+        base = dict(company="X", title="Technical Account Manager", location="Remote - US", pay_max=160000, url="",
+                    source="Greenhouse (x)", flags=[], posted=None)
+        fit = dict(base, description="Support enterprise customers with SSO and escalations.")
+        stretch = dict(base, description="Support enterprise customers with SSO and escalations. " + self.STRETCH)
+        fit_pts, stretch_pts = sj.score(fit, self.CFG)[0], sj.score(stretch, self.CFG)
+        self.assertEqual(fit_pts - stretch_pts[0], 4)
+        self.assertEqual(stretch_pts[2]["gaps"]["pts"], -4)
+        self.assertIn("stretch: asks for observability tools", " ".join(stretch_pts[1]))
+        self.assertIn("gaps", dict(sj.SCORE_CATEGORIES))
+
+
 class Contacts(unittest.TestCase):
     def test_finds_recruiter_and_skips_accommodation_email(self):
         d = ("Questions about the role? Reach out to Jordan Smith, our technical recruiter, at jordan.smith@acme.com. "

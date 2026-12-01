@@ -100,6 +100,11 @@
   "screening": {
    "maybe_penalty": -4,
    "mentioned_penalty": -2
+  },
+  "gaps": {
+   "required_penalty": -3,
+   "preferred_penalty": -1,
+   "max_penalty": -9
   }
  }
 }
