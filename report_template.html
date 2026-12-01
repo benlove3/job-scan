@@ -47,6 +47,12 @@ table { border-collapse:collapse; width:100%; margin-bottom:14px; font-size:13px
 th, td { border-bottom:1px solid var(--line); padding:5px 6px; text-align:left; vertical-align:top; }
 th { background:var(--head); position:sticky; top:var(--toolbar-h, 46px); z-index:1; }
 tr:hover td { background:var(--hover); }
+th button.sorth { background:none; border:0; padding:0; font:inherit; font-weight:bold; color:inherit; cursor:pointer;
+  text-align:left; white-space:nowrap; }
+th button.sorth:hover, th button.sorth:focus-visible { color:var(--accent); text-decoration:underline; }
+th .arrow { color:var(--accent); margin-left:3px; }
+th .arrow.idle { color:var(--muted); opacity:0; }
+th button.sorth:hover .arrow.idle { opacity:.6; }
 td.num { white-space:nowrap; font-variant-numeric:tabular-nums; }
 td.loc { max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 td.acts { white-space:nowrap; }
@@ -82,10 +88,7 @@ dialog li { margin-bottom:4px; }
   <select id="f-source" aria-label="Source filter"></select>
   <label><input type="checkbox" id="f-new"> New only</label>
   <label><input type="checkbox" id="f-pay"> Has pay</label>
-  <select id="sort" aria-label="Sort">
-    <option value="pay">Sort: pay</option><option value="score">Sort: score</option>
-    <option value="newest">Sort: newest listing</option><option value="company">Sort: company</option>
-  </select>
+  <span class="meta">Click a column header to sort</span>
   <button id="b-rank" type="button">⚖ Ranking</button>
   <button id="b-settings" type="button">⚙ Settings</button>
   <button id="b-theme" type="button">🌙 Dark</button>
@@ -184,13 +187,53 @@ function roleMatches(role, rec, f) {
   return true;
 }
 
-function sortRoles(list, how, weights) {
-  const c = list.slice(), when = r => r.posted || r.first_seen || "";
-  if (how === "score") c.sort((a, b) => (weightedScore(b.parts, weights) - weightedScore(a.parts, weights)) || ((b.pay || 0) - (a.pay || 0)));
-  else if (how === "newest") c.sort((a, b) => when(b).localeCompare(when(a)));
-  else if (how === "company") c.sort((a, b) => a.company.toLowerCase().localeCompare(b.company.toLowerCase()));
-  else c.sort((a, b) => (b.pay || 0) - (a.pay || 0));
-  return c;
+// Sortable columns. get(role, ctx) returns the value to sort on (empty = null, always listed last);
+// first = direction of the first click (numbers and dates start high/new, text starts A→Z).
+// ctx = { weights, rec: key => tracker record, statuses, samsara }.
+const SORT_COLS = {
+  title:    { label: "Role",     get: r => r.title },
+  company:  { label: "Company",  get: r => r.company },
+  location: { label: "Location", get: r => r.location },
+  pay:      { label: "Pay (top)", get: r => r.pay || null, first: "desc" },
+  listed:   { label: "Listed",   get: r => r.posted || r.first_seen || null, first: "desc" },
+  score:    { label: "Score",    get: (r, c) => r.closed ? null : weightedScore(r.parts, c.weights), first: "desc" },
+  since:    { label: "Since",    get: (r, c) => c.rec(r.key).status_date, first: "desc" },
+  applied:  { label: "Applied",  get: (r, c) => c.rec(r.key).applied_date, first: "desc" },
+  followup: { label: "Follow-up", get: (r, c) => c.rec(r.key).followup_due },
+  notes:    { label: "Notes",    get: (r, c) => ((c.samsara ? r.samsara_flags : r.flags) || []).join("; ") },
+  source:   { label: "Source",   get: r => sourceName(r.source) },
+  status:   { label: "Status",   get: (r, c) => { const s = c.rec(r.key).status; return s ? c.statuses.indexOf(s) : null; },
+              then: "since" },  // same status: most recent change first
+};
+
+function compareValues(a, b) {
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  return String(a).localeCompare(String(b), "en", { sensitivity: "base", numeric: true });
+}
+
+function sortBy(list, col, dir, ctx) {
+  const spec = SORT_COLS[col];
+  if (!spec) return list.slice();
+  const m = dir === "desc" ? -1 : 1;
+  const val = (sp, r) => { const v = sp.get(r, ctx); return v === undefined || v === null || v === "" ? null : (typeof v === "string" ? v.trim() : v); };
+  const score = r => r.closed ? -Infinity : weightedScore(r.parts, ctx.weights);
+  const keyed = list.map((r, i) => ({ r, i, v: val(spec, r), t: spec.then ? val(SORT_COLS[spec.then], r) : null }));
+  keyed.sort((a, b) => {
+    if ((a.v === null) !== (b.v === null)) return a.v === null ? 1 : -1;   // blanks last, either direction
+    if (a.v !== null) { const c = compareValues(a.v, b.v) * m; if (c) return c; }
+    if (spec.then && (a.t === null) !== (b.t === null)) return a.t === null ? 1 : -1;
+    if (a.t !== null && b.t !== null) { const c = compareValues(b.t, a.t); if (c) return c; }
+    return (score(b.r) - score(a.r)) || ((b.r.pay || 0) - (a.r.pay || 0)) || (a.i - b.i);  // ties: best score, then pay
+  });
+  return keyed.map(k => k.r);
+}
+
+// Header click: new column -> its first direction; again -> reversed; a third time -> back to the section's default.
+function nextSort(current, col, dflt) {
+  const first = (SORT_COLS[col] && SORT_COLS[col].first) || "asc";
+  if (!current || current[0] !== col) return [col, first];
+  if (current[1] === first) return [col, first === "asc" ? "desc" : "asc"];
+  return dflt;
 }
 
 function searchLinks(role) {
@@ -226,7 +269,8 @@ function followupEmail(role, rec) {
 const S = {
   tracker: { roles: {}, settings: {} },
   online: false,
-  f: { q: "", status: "", company: "", source: "", newOnly: false, hasPay: false, sort: "pay" },
+  f: { q: "", status: "", company: "", source: "", newOnly: false, hasPay: false },
+  sorts: {},   // section id -> [column, "asc"|"desc"] chosen by clicking headers
   openNotes: new Set(),
   hiddenOpen: false,
 };
@@ -238,6 +282,23 @@ const fmtPts = n => (n > 0 ? "+" : "") + n;
 const rec = key => S.tracker.roles[key] || {};
 const BY_KEY = {};          // key -> role (current roles, plus snapshots of tracked roles no longer in the scan)
 const SCAN_KEYS = new Set(); // keys present in this scan
+
+// Each table sorts on its own. null = keep the order the section computes (Top picks = ranking order).
+const DEFAULT_SORTS = { followups: ["followup", "asc"], mine: ["status", "asc"], top: null,
+  samfit: ["score", "desc"], samrest: ["score", "desc"], new: ["pay", "desc"], match: ["pay", "desc"],
+  nopay: ["score", "desc"], hidden: ["pay", "desc"] };
+const curSort = sec => S.sorts[sec] || DEFAULT_SORTS[sec];
+function sortSection(sec, list, opt = {}) {
+  const s = curSort(sec);
+  if (!s) return list;
+  return sortBy(list, s[0], s[1], { weights: settings().weights, rec, statuses: DATA.statuses, samsara: !!opt.samsara });
+}
+function th(sec, col, label) {
+  const s = curSort(sec), on = s && s[0] === col, name = label || SORT_COLS[col].label;
+  const aria = on ? ` aria-sort="${s[1] === "asc" ? "ascending" : "descending"}"` : "";
+  const arrow = on ? `<span class="arrow">${s[1] === "asc" ? "▲" : "▼"}</span>` : `<span class="arrow idle">▲</span>`;
+  return `<th${aria}><button type="button" class="sorth" data-sec="${sec}" data-col="${col}" title="Sort by ${esc(name)}">${esc(name)}${arrow}</button></th>`;
+}
 
 function settings() {
   const st = S.tracker.settings || {};
@@ -382,8 +443,10 @@ function row(r, opt = {}) {
 
 function table(list, opt = {}) {
   if (!list.length) return `<p class="none">${opt.empty || "None."}</p>`;
-  return `<table><tr><th>Role</th><th>Company</th><th>Location</th><th>Pay (top)</th><th>Listed</th><th>Score</th>
-    ${opt.why ? "<th>Why it stands out</th>" : ""}${opt.extraHead || ""}<th>Notes</th><th>Source</th><th>Status</th><th></th></tr>
+  const sec = opt.sec, h = col => th(sec, col);
+  list = sortSection(sec, list, opt);
+  return `<table><tr>${h("title")}${h("company")}${h("location")}${h("pay")}${h("listed")}${h("score")}
+    ${opt.why ? "<th>Why it stands out</th>" : ""}${opt.extraCol ? h(opt.extraCol) : ""}${h("notes")}${h("source")}${h("status")}<th></th></tr>
     ${list.map(r => row(r, opt)).join("")}</table>`;
 }
 
@@ -395,16 +458,14 @@ function render() {
   const roles = allRoles();
   const visible = r => !rec(r.key).hidden;
   const pass = r => roleMatches(r, rec(r.key), f);
-  const sorted = list => sortRoles(list, f.sort, w);
   const inSec = s => roles.filter(r => (r.sections || []).includes(s));
   const out = [];
 
   // Follow-ups
-  const fu = roles.filter(r => rec(r.key).status === "applied" && rec(r.key).followup_due)
-                  .sort((a, b) => rec(a.key).followup_due.localeCompare(rec(b.key).followup_due));
+  const fu = sortSection("followups", roles.filter(r => rec(r.key).status === "applied" && rec(r.key).followup_due));
   out.push(`<h2>🔔 Follow-ups (${fu.length})</h2>`);
   if (!fu.length) out.push(`<p class="none">None yet. Mark a role <b>Applied</b> to start a ${st.followup_days}-day follow-up countdown.</p>`);
-  else out.push(`<table><tr><th>Role</th><th>Company</th><th>Applied</th><th>Follow-up</th><th></th></tr>` +
+  else out.push(`<table><tr>${th("followups", "title")}${th("followups", "company")}${th("followups", "applied")}${th("followups", "followup")}<th></th></tr>` +
     fu.map(r => {
       const t = rec(r.key), d = dueLabel(t.followup_due, today);
       return `<tr><td><a href="${esc(safeUrl(r.url))}" target="_blank" rel="noopener noreferrer">${esc(r.title)}</a>${r.closed ? ` <span class="badge closed">posting no longer found</span>` : ""}</td>
@@ -416,40 +477,37 @@ function render() {
     }).join("") + `</table>`);
 
   // My applications
-  const order = DATA.statuses;
-  const mine = roles.filter(r => rec(r.key).status).filter(pass)
-    .sort((a, b) => (order.indexOf(rec(a.key).status) - order.indexOf(rec(b.key).status)) ||
-                    (rec(b.key).status_date || "").localeCompare(rec(a.key).status_date || ""));
+  const mine = roles.filter(r => rec(r.key).status).filter(pass);
   const mineTotal = roles.filter(r => rec(r.key).status).length;
   out.push(`<h2>📋 My applications (${count(mine.length, mineTotal)})</h2>`);
-  out.push(table(mine, { empty: "Nothing tracked yet. Use the Status menu on any role.",
-    extraHead: "<th>Since</th>", extraCols: 1, extra: r => `<td class="num">${esc(rec(r.key).status_date || "")}</td>` }));
+  out.push(table(mine, { sec: "mine", empty: "Nothing tracked yet. Use the Status menu on any role.",
+    extraCol: "since", extraCols: 1, extra: r => `<td class="num">${esc(rec(r.key).status_date || "")}</td>` }));
 
   // Top picks (ignores the toolbar filters; respects hidden)
   const picks = rankTop(inSec("match").filter(visible), w, st.top_count, st.max_per_company);
-  out.push(`<h2>⭐ Top picks (${picks.length})</h2><p class="meta">${esc(DATA.how)} At most ${st.max_per_company} per company. The toolbar filters don't apply here.</p>`);
-  out.push(table(picks, { why: true }));
+  out.push(`<h2>⭐ Top picks (${picks.length})</h2><p class="meta">${esc(DATA.how)} At most ${st.max_per_company} per company. The toolbar filters don't apply here.${S.sorts.top ? ` <a href="#" data-act="unsort" data-sec="top">Back to ranked order</a>` : ""}</p>`);
+  out.push(table(picks, { sec: "top", why: true }));
 
   // Samsara
   const sam = inSec("samsara").filter(visible);
-  const samFit = sortRoles(sam.filter(r => r.samsara_fits), "score", w).filter(pass);
-  const samRest = sortRoles(sam.filter(r => !r.samsara_fits), "score", w).filter(pass);
+  const samFit = sam.filter(r => r.samsara_fits).filter(pass);
+  const samRest = sam.filter(r => !r.samsara_fits).filter(pass);
   out.push(`<h2>Samsara (${sam.length})</h2><p class="meta">Every Samsara role open to Denver. ${sam.filter(r => r.samsara_new).length} new since last scan.</p>`);
-  out.push(`<h3>Fits your filters (${samFit.length})</h3><p class="meta">Ranked by score.</p>` + table(samFit, { why: true, samsara: true }));
-  out.push(`<h3>Other Samsara roles open to Denver (${samRest.length})</h3><p class="meta">Outside your main filters; the Notes column says why.</p>` + table(samRest, { samsara: true }));
+  out.push(`<h3>Fits your filters (${samFit.length})</h3><p class="meta">Ranked by score.</p>` + table(samFit, { sec: "samfit", why: true, samsara: true }));
+  out.push(`<h3>Other Samsara roles open to Denver (${samRest.length})</h3><p class="meta">Outside your main filters; the Notes column says why.</p>` + table(samRest, { sec: "samrest", samsara: true }));
 
   // New, All, Pay not listed
   for (const [sec, title, note] of [["new", "New since last scan", ""], ["match", "All current matches", ""],
                                     ["nopay", "Pay not listed", "Otherwise match; no pay range found in the posting."]]) {
-    const base = inSec(sec).filter(visible), list = sorted(base.filter(pass));
+    const base = inSec(sec).filter(visible), list = base.filter(pass);
     out.push(`<h2>${title} (${count(list.length, base.length)})</h2>${note ? `<p class="meta">${note}</p>` : ""}`);
-    out.push(table(list));
+    out.push(table(list, { sec }));
   }
 
   // Hidden
   const hid = roles.filter(r => rec(r.key).hidden);
   out.push(`<details id="hidden-box"${S.hiddenOpen ? " open" : ""}><summary>🙈 Hidden (${hid.length})</summary>` +
-    table(sorted(hid), { empty: "No hidden roles." }) + `</details>`);
+    table(hid, { sec: "hidden", empty: "No hidden roles." }) + `</details>`);
 
   if ((DATA.notes || []).length) out.push(`<details><summary>Job board changes (${DATA.notes.length})</summary><ul class="meta">${DATA.notes.map(e => `<li>${esc(e)}</li>`).join("")}</ul></details>`);
   if (DATA.errors.length) out.push(`<details><summary>Errors (${DATA.errors.length})</summary><ul class="meta">${DATA.errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul></details>`);
@@ -491,13 +549,18 @@ function openContacts(key) {
 // ------------------------------------------------------------------ toolbar, panels, events
 function writeHash() {
   const p = new URLSearchParams();
-  for (const [k, v] of Object.entries(S.f)) if (v && !(k === "sort" && v === "pay")) p.set(k, v === true ? "1" : v);
+  for (const [k, v] of Object.entries(S.f)) if (v) p.set(k, v === true ? "1" : v);
+  for (const [sec, s] of Object.entries(S.sorts)) p.set("sort-" + sec, s.join("."));
   const h = p.toString();
   history.replaceState(null, "", h ? "#" + h : location.pathname + location.search);
 }
 function readHash() {
   const p = new URLSearchParams(location.hash.slice(1));
   for (const k of Object.keys(S.f)) if (p.has(k)) S.f[k] = typeof S.f[k] === "boolean" ? p.get(k) === "1" : p.get(k);
+  for (const [k, v] of p) {
+    const [col, dir] = v.split(".");
+    if (k.startsWith("sort-") && k.slice(5) in DEFAULT_SORTS && SORT_COLS[col] && (dir === "asc" || dir === "desc")) S.sorts[k.slice(5)] = [col, dir];
+  }
 }
 
 function buildToolbar() {
@@ -512,11 +575,11 @@ function buildToolbar() {
   const sources = [...new Set(roles.map(r => sourceName(r.source)).filter(Boolean))].sort();
   $("f-source").innerHTML = `<option value="">All sources</option>` + sources.map(s => `<option>${esc(s)}</option>`).join("");
   $("q").value = S.f.q; $("f-status").value = S.f.status; $("f-company").value = S.f.company; $("f-source").value = S.f.source;
-  $("f-new").checked = S.f.newOnly; $("f-pay").checked = S.f.hasPay; $("sort").value = S.f.sort;
+  $("f-new").checked = S.f.newOnly; $("f-pay").checked = S.f.hasPay;
 
   let qTimer;
   $("q").addEventListener("input", e => { clearTimeout(qTimer); qTimer = setTimeout(() => { S.f.q = e.target.value.trim(); render(); }, 200); });
-  for (const [id, k] of [["f-status", "status"], ["f-company", "company"], ["f-source", "source"], ["sort", "sort"]])
+  for (const [id, k] of [["f-status", "status"], ["f-company", "company"], ["f-source", "source"]])
     $(id).addEventListener("change", e => { S.f[k] = e.target.value; render(); });
   $("f-new").addEventListener("change", e => { S.f.newOnly = e.target.checked; render(); });
   $("f-pay").addEventListener("change", e => { S.f.hasPay = e.target.checked; render(); });
@@ -568,6 +631,16 @@ function wireEvents() {
     if (el.dataset.act === "status") setRole(el.dataset.key, { status: el.value });
   });
   app.addEventListener("click", e => {
+    const sh = e.target.closest("button.sorth, a[data-act=unsort]");
+    if (sh) {
+      e.preventDefault();
+      const sec = sh.dataset.sec;
+      const next = sh.dataset.act === "unsort" ? null : nextSort(curSort(sec), sh.dataset.col, DEFAULT_SORTS[sec]);
+      const same = (a, b) => (!a && !b) || (a && b && a[0] === b[0] && a[1] === b[1]);
+      if (same(next, DEFAULT_SORTS[sec])) delete S.sorts[sec]; else S.sorts[sec] = next;
+      render();
+      return;
+    }
     const el = e.target.closest("button[data-act]");
     if (!el) return;
     const key = el.dataset.key, act = el.dataset.act;
