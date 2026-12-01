@@ -23,7 +23,7 @@
  ],
  "himalayas_max_pages_per_query": 40,
  "himalayas_delay_seconds": 1.2,
- "max_discovery_probes": 60,
+ "max_discovery_probes": 150,
  "himalayas_requests_per_minute": 50,
  "board_workers": 12,
  "recheck_no_board_days": 30,
