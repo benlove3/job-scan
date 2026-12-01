@@ -572,11 +572,125 @@ SPECIALTIES = {
     "support & escalations": r"\b(escalat\w+|technical support|support tickets?|ticketing|incident management)\b",
 }
 
+# Skills the user doesn't have yet. A posting that asks for experience with one of these is a stretch, so it
+# loses points (more when required, less when nice-to-have). Delete an entry once it's been learned and can be
+# claimed honestly, e.g. "object storage / S3" after the S3 lab.
+SKILL_GAPS = {
+    "observability tools": r"\b(datadog|dynatrace|splunk|new relic|grafana|prometheus|elastic ?search|elastic stack|elk"
+                           r"|opentelemetry|otel|observability|apm|pagerduty|opsgenie)\b",
+    "SRE / DevOps": r"\b(site reliability|sre|devops|distributed systems|cloud[- ]native)\b",
+    "Kubernetes / containers": r"\b(kubernetes|k8s|docker|containeri[sz]ed|containers|helm|openshift|service mesh)\b",
+    "infrastructure as code": r"\b(terraform|ansible|pulumi|cloudformation|puppet)\b",
+    "cloud certification": r"\b(aws certified|aws certifications?|azure certifi\w+|google cloud certifi\w+|gcp certifi\w+)\b",
+    "security engineering": r"\b(siem|soar|edr|xdr|threat hunting|penetration testing|pen testing|cissp|oscp|cism)\b",
+    "Java / C# / Go / C++": r"(?<![\w.])(java(?!script)|c#|\.net|golang|c\+\+|scala)(?![\w+#])",
+    "JavaScript / TypeScript": r"\b(javascript|typescript|node\.?js|react\.?js|react native)\b",
+    "network engineering": r"\b(bgp|ospf|ccna|ccnp|ccie|sd-wan|routing and switching)\b",
+    "data engineering": r"\b(spark|databricks|snowflake|airflow|dbt|kafka|data warehous\w+|etl)\b",
+    "ML engineering": r"\b(pytorch|tensorflow|mlops|model training|fine-tuning models?)\b",
+    "object storage / S3": r"\b(object storage|s3 api|amazon s3|s3-compatible)\b",
+    "cybersecurity / Zero Trust": r"\b(zero trust|cybersecurity domain|security architecture)\b",
+}
+SKILL_GAP_RES = {name: re.compile(rx, re.I) for name, rx in SKILL_GAPS.items()}
+# A catalog term only counts when its sentence asks for experience with it, not when the posting merely
+# names it ("Snowflake is the AI Data Cloud", "help customers adopt Kubernetes").
+EXPERIENCE_CUE_RE = re.compile(r"\b(experience[ds]?|proficien\w*|expertise|expert|knowledge|familiar\w*|hands-on|background"
+                               r"|understanding|certifi\w+|skill(?:s|ed)?|fluen\w*|comfortable|years?"
+                               r"|exposure|track record|competen\w*|mastery)\b", re.I)
+# "Will learn Ansible if not already proficient", "a desire to expand those skills": not a requirement.
+WILL_LEARN_RE = re.compile(r"\b(?:learn(?:ing)?|willing(?:ness)?|eager|desire|open) to\b|\bif not already\b", re.I)
+# "Or equivalent experience" lets experience stand in, so the skill counts as nice-to-have, not required.
+EQUIVALENT_RE = re.compile(r"\bequivalent\b|\bor (?:related |relevant )?(?:practical |work |professional )?experience\b", re.I)
+# When the same sentence also offers something the user has, it's an either/or the user already meets:
+# "one language such as Python, JavaScript, or Java"; "SQL, data warehousing, or BI tools (Tableau…)".
+SATISFIED_BY = {
+    "JavaScript / TypeScript": re.compile(r"\bpython\b", re.I),
+    "Java / C# / Go / C++": re.compile(r"\bpython\b", re.I),
+    "data engineering": re.compile(r"\b(?:sql|tableau|bi tools?|reporting|dashboards?)\b", re.I),
+}
+# These two carry their own "experience" wording, so they need no extra cue.
+TECH_DEGREE_RE = re.compile(r"\b(?:bachelor'?s|b\.?s\.?|degree)\b[^.\n]{0,80}?\b(?:computer science|computer engineering"
+                            r"|engineering|information technology|technical (?:field|discipline)|stem)\b", re.I)
+# A degree list that also allows non-technical fields ("CS, engineering, finance, business…") isn't a gap.
+NONTECH_FIELD_RE = re.compile(r"\b(?:business|finance|marketing|communications?|liberal arts|any (?:field|discipline)"
+                              r"|economics|accounting)\b", re.I)
+PRESALES_YEARS_RE = re.compile(r"\b\d+\+?\s*(?:-\s*\d+\s*)?(?:years?|yrs)\b[^.\n]{0,60}?\b(?:pre-?sales|sales engineer(?:ing)?"
+                               r"|solutions? engineer(?:ing)?|solutions? consult(?:ing|ant))\b", re.I)
+# "…in pre-sales, customer success, or support" / "a customer-facing technical role: solutions engineering, …":
+# the user's support and customer-facing background satisfies these.
+PRESALES_ALT_RE = re.compile(r"\b(?:support|customer success|technical success|technical account|implementation"
+                             r"|account management|customer-facing (?:technical )?(?:role|position|capacity)s?)\b", re.I)
+
+
+def _sentence(desc, m):
+    """The sentence or list item around a match, capped at ~120 characters each side."""
+    start = max(max(desc.rfind(c, 0, m.start()) for c in ".\n•;") + 1, m.start() - 120)
+    ends = [i for i in (desc.find(c, m.end()) for c in ".\n•;") if i != -1]
+    return desc[start:min(min(ends, default=len(desc)), m.end() + 120)]
+
+
+def _gap_level(desc, m, sentence):
+    """'preferred' if the sentence is soft ("a plus", "preferred") or sits under a Preferred/Nice-to-have heading."""
+    before = desc[max(0, m.start() - 3000):m.start()]
+    last_pref = max((x.end() for x in PREFERRED_HEAD_RE.finditer(before)), default=-1)
+    last_req = max((x.end() for x in REQUIRED_HEAD_RE.finditer(before)), default=-1)
+    # ">=": in "Preferred Qualifications" both heading patterns end at the same place, and it's a Preferred heading.
+    if GOV_SCREEN_SOFT_RE.search(sentence) or (last_pref != -1 and last_pref >= last_req):
+        return "preferred"
+    return "required"
+
+
+def skill_gaps(desc, company=""):
+    """{gap name: 'required' | 'preferred'} for skills the posting asks for that the user doesn't have yet.
+    The company's own name doesn't count ("position Databricks as the foundation…" in a Databricks posting)."""
+    desc = desc or ""
+    own = norm(company)
+    found = {}
+
+    def note(name, level):
+        if found.get(name) != "required":
+            found[name] = level
+
+    for name, rx in SKILL_GAP_RES.items():
+        for m in rx.finditer(desc):
+            if own and norm(m.group(0)) in own.split():
+                continue
+            s = _sentence(desc, m)
+            if not EXPERIENCE_CUE_RE.search(s) or WILL_LEARN_RE.search(s):
+                continue
+            if name in SATISFIED_BY and SATISFIED_BY[name].search(s):
+                continue
+            note(name, "preferred" if EQUIVALENT_RE.search(s) else _gap_level(desc, m, s))
+            if found[name] == "required":
+                break
+    for m in TECH_DEGREE_RE.finditer(desc):
+        s = _sentence(desc, m)
+        if not EQUIVALENT_RE.search(s) and not NONTECH_FIELD_RE.search(s):
+            note("technical degree", _gap_level(desc, m, s))
+    for m in PRESALES_YEARS_RE.finditer(desc):
+        s = _sentence(desc, m)
+        if not PRESALES_ALT_RE.search(s):
+            note("years of pre-sales experience", _gap_level(desc, m, s))
+    return found
+
+
+def skill_gap_points(desc, cfg=None, company=""):
+    """Top-picks penalty for stretch requirements. Returns (points, reason or '')."""
+    g = ((cfg or CFG).get("top_picks") or {}).get("gaps") or {}
+    found = skill_gaps(desc, company)
+    req = [n for n, lvl in found.items() if lvl == "required"]
+    pref = [n for n, lvl in found.items() if lvl == "preferred"]
+    pts = len(req) * g.get("required_penalty", -3) + len(pref) * g.get("preferred_penalty", -1)
+    pts = max(pts, g.get("max_penalty", -9))
+    reason = "; ".join(x for x in (("stretch: asks for " + ", ".join(req)) if req else "",
+                                   ("nice-to-have: " + ", ".join(pref)) if pref else "") if x)
+    return pts, reason
+
 
 # Score categories, in display order: (key, label shown on the page's Ranking panel).
 SCORE_CATEGORIES = [
     ("role", "Role type"), ("specialty", "Your specialties"), ("keywords", "Experience keywords"),
-    ("colorado", "Colorado connection"), ("pay", "Pay $130k+"), ("senior", "Very high pay (seniority)"),
+    ("gaps", "Skill gaps (stretch)"), ("colorado", "Colorado connection"), ("pay", "Pay $130k+"), ("senior", "Very high pay (seniority)"),
     ("fresh", "Listing age"), ("travel", "Travel"), ("on_call", "On-call / off-hours"),
     ("screening", "Drug test / clearance"), ("caveats", "Other caveats (quota, location…)"),
     ("direct", "Company's own job board"),
@@ -615,6 +729,8 @@ def score(job, cfg=None):
     hits = sum(1 for p in kws.values() if re.search(p, d, re.I))
     if hits > 3:
         add("keywords", min(4, hits - 3))
+    gp, greason = skill_gap_points(d, cfg, job.get("company", ""))
+    add("gaps", gp, greason)
     if COLORADO_RE.search(job.get("location") or "") or re.search(r"\b(headquartered|based|office)\b[^.]{0,40}\b(denver|colorado)\b", d, re.I):
         add("colorado", 2, "Colorado/Denver connection")
     pay = job.get("pay_max") or 0
@@ -1218,7 +1334,9 @@ def listed(j):
 
 HOW_RANKED = ("Ranked by: customer-facing technical role (TAM, customer success/implementation engineer) over pure "
               "pre-sales; overlap with your specialties (Apple devices, identity, education, IoT/hardware, support and "
-              "escalations); how many of your experience keywords the posting mentions; Colorado/Denver connection; pay of "
+              "escalations); how many of your experience keywords the posting mentions; minus points for skills you don't have "
+              "yet that the posting asks for (observability tools, Kubernetes, Terraform, a technical degree, years of "
+              "pre-sales…; more if required, less if nice-to-have); Colorado/Denver connection; pay of "
               "$130k+ (very high pay counts against, as it suggests a more senior level); fresh listings up, listings over 60 "
               "days old down; no travel listed scores best, more travel lower (higher pay softens it); minus points for "
               "on-call/off-hours work, any drug-test or clearance mention, and quota, commission or location caveats; a point "
