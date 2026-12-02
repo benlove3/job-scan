@@ -11,7 +11,7 @@ assert(m, "PURE block not found in report_template.html");
 const ctx = {};
 vm.createContext(ctx);
 vm.runInContext(m[1] + "\n;Object.assign(this, {STATUS_LABELS, weightedScore, normCompany, rankTop, daysBetween, addDays, " +
-                "dueLabel, sourceName, roleMatches, SORT_COLS, sortBy, nextSort, searchLinks, claudePrompt, followupEmail});", ctx);
+                "dueLabel, sourceName, roleMatches, SORT_COLS, sortBy, nextSort, searchLinks, claudePrompt, followupEmail, appliedOrLater});", ctx);
 const P = ctx;
 
 const arr = a => Array.from(a);  // arrays made in the vm sandbox have a different prototype
@@ -111,10 +111,19 @@ test("status sorts in pipeline order, then most recent change; untracked last", 
 
 test("notes and source columns", () => {
   const list = [role("A", "x", {}, 1, { flags: ["travel up to 25%"], source: "Lever (a)" }),
-                role("B", "x", {}, 1, { flags: [], source: "Ashby (b)", samsara_flags: ["Atlanta only"] })];
-  assert.deepStrictEqual(by(list, "notes", "asc"), ["A", "B"]);
-  assert.deepStrictEqual(by(list, "notes", "asc", sctx({}, { samsara: true })), ["B", "A"]);
+                role("B", "x", {}, 1, { flags: [], source: "Ashby (b)" })];
+  assert.deepStrictEqual(by(list, "notes", "asc"), ["A", "B"]);   // roles with no notes are listed last
   assert.deepStrictEqual(by(list, "source", "asc"), ["B", "A"]);
+});
+
+test("appliedOrLater: Applied and later statuses leave Top picks", () => {
+  for (const s of ["applied", "interviewing", "offer", "rejected", "withdrawn"]) assert(P.appliedOrLater(s, STATUSES), s);
+  for (const s of ["", "interested", undefined]) assert(!P.appliedOrLater(s, STATUSES), String(s));
+  // Used with rankTop: the next-best role fills the slot an applied role leaves.
+  const roles = [role("A", "x", { role: { pts: 9 } }), role("B", "x", { role: { pts: 5 } }), role("C", "x", { role: { pts: 1 } })];
+  const recs = { "a|x": { status: "applied" } };
+  const picks = P.rankTop(roles.filter(r => !P.appliedOrLater((recs[r.key] || {}).status, STATUSES)), {}, 2, 2);
+  assert.deepStrictEqual(arr(picks).map(r => r.company), ["B", "C"]);
 });
 
 test("header clicks: first direction, reverse, then back to the section default", () => {

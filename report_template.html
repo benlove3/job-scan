@@ -153,6 +153,12 @@ function rankTop(roles, weights, count, perCompany) {
   return out;
 }
 
+// True once a role is Applied or further along (Interviewing, Offer, Rejected, Withdrawn): those leave Top picks.
+// statuses = DATA.statuses, in pipeline order.
+function appliedOrLater(status, statuses) {
+  return !!status && statuses.indexOf(status) >= statuses.indexOf("applied");
+}
+
 function daysBetween(fromStr, toStr) {
   return Math.round((Date.parse(toStr + "T00:00:00Z") - Date.parse(fromStr + "T00:00:00Z")) / 86400000);
 }
@@ -182,14 +188,14 @@ function roleMatches(role, rec, f) {
   else if (f.status && st !== f.status) return false;
   if (f.company && normCompany(role.company) !== f.company) return false;
   if (f.source && sourceName(role.source) !== f.source) return false;
-  if (f.newOnly && !(role.sections || []).includes("new") && !role.samsara_new) return false;
+  if (f.newOnly && !(role.sections || []).includes("new")) return false;
   if (f.hasPay && !role.pay) return false;
   return true;
 }
 
 // Sortable columns. get(role, ctx) returns the value to sort on (empty = null, always listed last);
 // first = direction of the first click (numbers and dates start high/new, text starts A→Z).
-// ctx = { weights, rec: key => tracker record, statuses, samsara }.
+// ctx = { weights, rec: key => tracker record, statuses }.
 const SORT_COLS = {
   title:    { label: "Role",     get: r => r.title },
   company:  { label: "Company",  get: r => r.company },
@@ -200,7 +206,7 @@ const SORT_COLS = {
   since:    { label: "Since",    get: (r, c) => c.rec(r.key).status_date, first: "desc" },
   applied:  { label: "Applied",  get: (r, c) => c.rec(r.key).applied_date, first: "desc" },
   followup: { label: "Follow-up", get: (r, c) => c.rec(r.key).followup_due },
-  notes:    { label: "Notes",    get: (r, c) => ((c.samsara ? r.samsara_flags : r.flags) || []).join("; ") },
+  notes:    { label: "Notes",    get: r => (r.flags || []).join("; ") },
   source:   { label: "Source",   get: r => sourceName(r.source) },
   status:   { label: "Status",   get: (r, c) => { const s = c.rec(r.key).status; return s ? c.statuses.indexOf(s) : null; },
               then: "since" },  // same status: most recent change first
@@ -285,13 +291,13 @@ const SCAN_KEYS = new Set(); // keys present in this scan
 
 // Each table sorts on its own. null = keep the order the section computes (Top picks = ranking order).
 const DEFAULT_SORTS = { followups: ["followup", "asc"], mine: ["status", "asc"], top: null,
-  samfit: ["score", "desc"], samrest: ["score", "desc"], new: ["pay", "desc"], match: ["pay", "desc"],
+  new: ["pay", "desc"], match: ["pay", "desc"],
   nopay: ["score", "desc"], hidden: ["pay", "desc"] };
 const curSort = sec => S.sorts[sec] || DEFAULT_SORTS[sec];
-function sortSection(sec, list, opt = {}) {
+function sortSection(sec, list) {
   const s = curSort(sec);
   if (!s) return list;
-  return sortBy(list, s[0], s[1], { weights: settings().weights, rec, statuses: DATA.statuses, samsara: !!opt.samsara });
+  return sortBy(list, s[0], s[1], { weights: settings().weights, rec, statuses: DATA.statuses });
 }
 function th(sec, col, label) {
   const s = curSort(sec), on = s && s[0] === col, name = label || SORT_COLS[col].label;
@@ -409,11 +415,11 @@ function statusSelect(r) {
 function row(r, opt = {}) {
   const t = rec(r.key);
   const badges = [
-    (r.sections || []).includes("new") || (opt.samsara && r.samsara_new) ? `<span class="badge new">NEW</span>` : "",
+    (r.sections || []).includes("new") ? `<span class="badge new">NEW</span>` : "",
     r.closed ? `<span class="badge closed" title="Not in the latest scan: the posting may be closed or no longer matches">posting no longer found</span>` : "",
     t.note ? `<span class="badge" title="${esc(t.note)}">📝</span>` : "",
   ].join("");
-  const flags = opt.samsara ? (r.samsara_flags || []) : (r.flags || []);
+  const flags = r.flags || [];
   const extra = opt.extra ? opt.extra(r) : "";
   const hidden = !!t.hidden;
   const html = `<tr>
@@ -444,7 +450,7 @@ function row(r, opt = {}) {
 function table(list, opt = {}) {
   if (!list.length) return `<p class="none">${opt.empty || "None."}</p>`;
   const sec = opt.sec, h = col => th(sec, col);
-  list = sortSection(sec, list, opt);
+  list = sortSection(sec, list);
   return `<table><tr>${h("title")}${h("company")}${h("location")}${h("pay")}${h("listed")}${h("score")}
     ${opt.why ? "<th>Why it stands out</th>" : ""}${opt.extraCol ? h(opt.extraCol) : ""}${h("notes")}${h("source")}${h("status")}<th></th></tr>
     ${list.map(r => row(r, opt)).join("")}</table>`;
@@ -483,18 +489,11 @@ function render() {
   out.push(table(mine, { sec: "mine", empty: "Nothing tracked yet. Use the Status menu on any role.",
     extraCol: "since", extraCols: 1, extra: r => `<td class="num">${esc(rec(r.key).status_date || "")}</td>` }));
 
-  // Top picks (ignores the toolbar filters; respects hidden)
-  const picks = rankTop(inSec("match").filter(visible), w, st.top_count, st.max_per_company);
-  out.push(`<h2>⭐ Top picks (${picks.length})</h2><p class="meta">${esc(DATA.how)} At most ${st.max_per_company} per company. The toolbar filters don't apply here.${S.sorts.top ? ` <a href="#" data-act="unsort" data-sec="top">Back to ranked order</a>` : ""}</p>`);
+  // Top picks (ignores the toolbar filters; leaves out hidden roles and ones already applied to)
+  const notApplied = r => !appliedOrLater(rec(r.key).status, DATA.statuses);
+  const picks = rankTop(inSec("match").filter(visible).filter(notApplied), w, st.top_count, st.max_per_company);
+  out.push(`<h2>⭐ Top picks (${picks.length})</h2><p class="meta">${esc(DATA.how)} At most ${st.max_per_company} per company. Roles you've applied to (or moved further along) are left out here; they stay in My applications and the lists below. The toolbar filters don't apply here.${S.sorts.top ? ` <a href="#" data-act="unsort" data-sec="top">Back to ranked order</a>` : ""}</p>`);
   out.push(table(picks, { sec: "top", why: true }));
-
-  // Samsara
-  const sam = inSec("samsara").filter(visible);
-  const samFit = sam.filter(r => r.samsara_fits).filter(pass);
-  const samRest = sam.filter(r => !r.samsara_fits).filter(pass);
-  out.push(`<h2>Samsara (${sam.length})</h2><p class="meta">Every Samsara role open to Denver. ${sam.filter(r => r.samsara_new).length} new since last scan.</p>`);
-  out.push(`<h3>Fits your filters (${samFit.length})</h3><p class="meta">Ranked by score.</p>` + table(samFit, { sec: "samfit", why: true, samsara: true }));
-  out.push(`<h3>Other Samsara roles open to Denver (${samRest.length})</h3><p class="meta">Outside your main filters; the Notes column says why.</p>` + table(samRest, { sec: "samrest", samsara: true }));
 
   // New, All, Pay not listed
   for (const [sec, title, note] of [["new", "New since last scan", ""], ["match", "All current matches", ""],
