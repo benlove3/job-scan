@@ -63,7 +63,7 @@ Everything you set is saved in `tracker.json` (git-ignored). Opening `report.htm
 
 ### Sections
 
-`report.html` starts with **Top picks**: a short list ranked by a transparent score. It favors customer-facing technical roles, overlap with your specialties, Colorado connections, realistic pay, fresh listings, and no quota, location or travel caveats. Each pick shows why it scored well. After that come new-since-last-scan roles, all current matches, and matches with no listed pay. Every row shows how long the role has been listed (from the source's posting date, or the date the scan first saw it).
+`report.html` starts with **Top picks**: a short list ranked by a transparent score. It favors customer-facing technical roles, overlap with your specialties, Colorado connections, realistic pay, fresh listings, and no quota, location or travel caveats. Each pick shows why it scored well. Once you mark a role **Applied** (or move it further along: Interviewing, Offer, Rejected, Withdrawn), it leaves Top picks and the next-best role takes its place. It stays in My applications and the full lists. After that come new-since-last-scan roles, all current matches, and matches with no listed pay. Every row shows how long the role has been listed (from the source's posting date, or the date the scan first saw it).
 
 ### Optional: run on a schedule (systemd user timer)
 

@@ -340,26 +340,39 @@ class DrugTestAndClearance(unittest.TestCase):
         self.assertEqual(s_plain - 4, s_soft)
 
 
-class SamsaraSection(unittest.TestCase):
-    def j(self, title, loc, desc="", pay=184500):
+class SamsaraLikeAnyCompany(unittest.TestCase):
+    """Samsara no longer has its own section: its roles go through the same filters as every company."""
+    def j(self, title, loc, desc="Great role.", pay=184500):
         return dict(company="Samsara", title=title, location=loc, remote=None, description=desc, pay_max=pay,
                     url="u", source="Greenhouse (samsara)")
 
-    def test_keeps_quota_roles_but_labels_them(self):
+    def test_main_filters_apply(self):
         west = self.j("Enterprise Core Sales Engineer - West",
                       "Remote - AZ; Remote - CA; Remote - CO; Remote - NV; Remote - OR; Remote - Seattle",
                       "An Enterprise Sales Engineer will still carry a quota.")
-        tam = self.j("Technical Account Manager", "Remote - US; USA", pay=130050)
-        low = self.j("Solutions Integration Engineer III", "Remote - US", pay=95000)
-        out = {r["title"]: r for r in sj.samsara_roles([west, tam, low])}
-        self.assertIn("individual quota", out["Enterprise Core Sales Engineer - West"]["flags"])
-        self.assertEqual(out["Technical Account Manager"]["flags"], [])
-        self.assertTrue(any("under" in f for f in out["Solutions Integration Engineer III"]["flags"]))
+        self.assertIsNone(sj.evaluate(west)[0])                                    # individual quota: dropped
+        self.assertEqual(sj.evaluate(self.j("Technical Account Manager", "Remote - US; USA", pay=130050))[0], "match")
+        self.assertIsNone(sj.evaluate(self.j("Solutions Integration Engineer III", "Remote - US", pay=95000))[0])
+        self.assertFalse(hasattr(sj, "samsara_roles"))
 
-    def test_drops_roles_not_open_to_denver(self):
-        midwest = self.j("Sales Engineer, Mid Market - Midwest", "Remote - MI; Remote - MN; Remote - MO; Remote - OH; Remote - WI")
-        other_co = dict(self.j("Technical Account Manager", "Remote - US"), company="Motive", source="Greenhouse (gomotive)")
-        self.assertEqual(sj.samsara_roles([midwest, other_co]), [])
+    def test_report_has_no_samsara_fields(self):
+        role = dict(self.j("Technical Account Manager", "Remote - US"), key="samsara|technical account manager",
+                    flags=[], parts={}, posted=None, first_seen=None)
+        stats = {"jobs_seen": 1, "boards_ok": 1, "errors": []}
+        data = sj.report_data([], [role], [], stats)
+        self.assertEqual(data["roles"][0]["sections"], ["match"])
+        self.assertFalse(any(k.startswith("samsara") for k in data["roles"][0]))
+
+
+class TopPickCandidates(unittest.TestCase):
+    def test_applied_or_later_leave_top_picks(self):
+        self.assertEqual(sj.APPLIED_OR_LATER, {"applied", "interviewing", "offer", "rejected", "withdrawn"})
+        jobs = [{"key": k} for k in ("new", "interested", "applied", "interviewing", "rejected", "hidden")]
+        tracker = {"roles": {"interested": {"status": "interested"}, "applied": {"status": "applied"},
+                             "interviewing": {"status": "interviewing"}, "rejected": {"status": "rejected"},
+                             "hidden": {"hidden": True}}}
+        self.assertEqual([j["key"] for j in sj.top_pick_candidates(jobs, tracker)], ["new", "interested"])
+        self.assertEqual(len(sj.top_pick_candidates(jobs, {"roles": {}})), 6)
 
 
 class FakeClock:

@@ -763,6 +763,13 @@ def score(job, cfg=None):
     return weighted_total(parts, weights), why, parts
 
 
+def top_pick_candidates(matches, tracker):
+    """Matches that can be Top picks: not hidden, and not yet Applied (or further along) in the tracker."""
+    roles = tracker.get("roles", {})
+    return [j for j in matches if not roles.get(j["key"], {}).get("hidden")
+            and roles.get(j["key"], {}).get("status") not in APPLIED_OR_LATER]
+
+
 def top_picks(matches, cfg=None):
     cfg = cfg or CFG
     tp = cfg.get("top_picks", {})
@@ -1386,6 +1393,8 @@ def contacts_from_text(desc):
 # ---------------------------------------------------------------- tracker (statuses, notes, hidden, settings)
 
 STATUSES = ["", "interested", "applied", "interviewing", "offer", "rejected", "withdrawn"]
+# Once a role is Applied (or further along), it leaves Top picks; it stays in My applications and the full lists.
+APPLIED_OR_LATER = frozenset(STATUSES[STATUSES.index("applied"):])
 SNAPSHOT_KEYS = ("title", "company", "url", "pay", "location", "source")
 
 
@@ -1531,7 +1540,7 @@ def duration_text(seconds):
     return f"{s // 60} min {s % 60} s" if s >= 60 else f"{s} s"
 
 
-def report_data(new, current, nopay, stats, samsara=(), samsara_new=()):
+def report_data(new, current, nopay, stats):
     """Everything the interactive page needs, as one JSON-able dict."""
     roles = {}
     new_keys = {j["key"] for j in new}
@@ -1539,14 +1548,6 @@ def report_data(new, current, nopay, stats, samsara=(), samsara_new=()):
         roles[j["key"]] = role_record(j, ["match"] + (["new"] if j["key"] in new_keys else []))
     for j in nopay:
         roles[j["key"]] = role_record(j, ["nopay"])
-    sam_new = {j["key"] for j in samsara_new}
-    for j in samsara:
-        r = roles.get(j["key"]) or role_record(j, [])
-        r["sections"].append("samsara")
-        r["samsara_flags"] = list(j["flags"])
-        r["samsara_fits"] = bool(j.get("fits"))
-        r["samsara_new"] = j["key"] in sam_new
-        roles[j["key"]] = r
     cfg_tp = CONFIG_DEFAULTS.get("top_picks") or {}
     return {
         "scanned": f"{datetime.now():%Y-%m-%d %H:%M}",
@@ -1712,48 +1713,6 @@ def main():
     return finish(jobs, hima, stats, boards, data, dry, quiet)
 
 
-def samsara_roles(jobs):
-    """Every Samsara role open to Denver, *without* the pay and quota filters (this replaces the old
-    standalone Samsara watcher). Roles the main filters would hide are kept but labeled."""
-    out = {}
-    for j in jobs:
-        if not j["source"].startswith("Greenhouse (samsara)"):
-            continue
-        if not title_ok(j["title"], CFG.get("skip_levels", ())) or not title_location_ok(j["title"]):
-            continue
-        if not description_location_ok(j["description"]):
-            continue
-        ok, note = location_ok(j["location"], j.get("remote"), j["description"])
-        if not ok:
-            continue
-        flags = [note] if note else []
-        q = quota_status(j["description"])
-        if q == "individual":
-            flags.append("individual quota")
-        elif q == "mention":
-            flags.append("mentions quota — check")
-        if INDIVIDUAL_COMMISSION_RE.search(j["description"] or ""):
-            flags.append("commission tied to individual targets — check")
-        if j["pay_max"] is None:
-            flags.append("pay not listed")
-        elif j["pay_max"] < CFG["min_pay_top"]:
-            flags.append(f"top of range under ${CFG['min_pay_top']:,}")
-        t = travel_note(j["description"])
-        if t:
-            flags.append(t)
-        oc = on_call_note(j["description"])
-        if oc:
-            flags.append(oc)
-        if drug_test_level(j["description"]) == "required":
-            flags.append("requires a drug test")
-        if clearance_level(j["description"]) == "required":
-            flags.append("requires a government clearance")
-        flags += screening_notes(j["description"])
-        key = job_key(j["company"], j["title"])
-        out[key] = {**j, "flags": flags, "key": key}
-    return sorted(out.values(), key=lambda j: -(j["pay_max"] or 0))
-
-
 def finish(jobs, hima, stats, boards, data, dry, quiet):
     progress(f"Filtering and ranking {len(jobs):,} postings…")
     # Filter and dedupe (prefer direct job-board listings over aggregators).
@@ -1785,19 +1744,7 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
         first_seen.setdefault(j["key"], today)
         j["first_seen"] = first_seen[j["key"]]
         j["score"], j["why"], j["parts"] = score(j)
-    picks = top_picks([j for j in matches if j["key"] not in hidden])
-    samsara = samsara_roles(jobs)
-    match_keys = {j["key"] for j in matches}
-    for j in samsara:
-        first_seen.setdefault(j["key"], today)
-        j["first_seen"] = first_seen[j["key"]]
-        j["fits"] = j["key"] in match_keys
-        j["score"], j["why"], j["parts"] = score(j)
-    # Roles that pass the main filters first (by ranking score), then the rest (also by score).
-    samsara.sort(key=lambda j: (not j["fits"], -j["score"], -(j.get("pay_max") or 0)))
-    samsara_baseline = "samsara_seen" not in state  # first run with this section: no alert flood
-    samsara_seen = set(state.get("samsara_seen", []))
-    samsara_new = [] if samsara_baseline else [j for j in samsara if j["key"] not in samsara_seen and j["key"] not in hidden]
+    picks = top_picks(top_pick_candidates(matches, tracker))
     new = [j for j in matches if j["key"] not in seen and j["key"] not in hidden]
     # The first run where Himalayas actually returns jobs is a quiet baseline for its listings, so a
     # source coming online doesn't produce a flood of "new" alerts for roles that were already open.
@@ -1823,10 +1770,6 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
         for j in picks:
             parts = " ".join(f"{k}{v['pts']:+g}" for k, v in j["parts"].items())
             print(f"  [{j['score']:>4}] ${j['pay_max']:>9,.0f} | {listed(j):>18} | {j['title']} | {j['company']} | {parts} | {'; '.join(j['flags'])}")
-        print("== SAMSARA ==")
-        for j in samsara:
-            pay = f"${j['pay_max']:,.0f}" if j.get("pay_max") else "—"
-            print(f"  {'FITS' if j['fits'] else '    '} [{j['score']:>4}] {pay:>10} | {listed(j):>18} | {j['title']} | {j['location'][:50]} | {'; '.join(j['flags'])}")
         print("== ALL ==")
         for j in matches:
             print(f"{'NEW ' if j in new else '    '}${j['pay_max']:>9,.0f} | {j['title']} | {j['company']} | {j['location'][:60]} | {j['source']} | {'; '.join(j['flags'])} | {j['url']}")
@@ -1838,20 +1781,17 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
         COMPANIES.write_text(json.dumps(data, indent=1))
         return 0
 
-    REPORT.write_text(render_report(report_data(new, matches, nopay, stats, samsara, samsara_new)))
+    REPORT.write_text(render_report(report_data(new, matches, nopay, stats)))
     COMPANIES.write_text(json.dumps(data, indent=1))
-    current = {j["key"] for j in matches + nopay + samsara}
-    samsara_ok = any(s.startswith("samsara") for s, _ in boards) and not any(e.startswith("samsara:") for e in stats["errors"])
+    current = {j["key"] for j in matches + nopay}
     SEEN.write_text(json.dumps({"keys": sorted(seen | {j["key"] for j in matches}),
-                                "samsara_seen": sorted(samsara_seen | {j["key"] for j in samsara}) if samsara_ok
-                                else sorted(samsara_seen),
                                 "first_seen": {k: v for k, v in first_seen.items() if k in current},
                                 "himalayas_baselined": state.get("himalayas_baselined", False) or bool(hima)}, indent=0))
     if "--open" in sys.argv and "--serve" not in sys.argv:
         subprocess.run(["xdg-open", str(REPORT)], check=False)
     log(summary)
     print(summary)
-    print(f"Top picks: {len(picks)}, Samsara roles: {len(samsara)} ({len(samsara_new)} new). Report: {REPORT}")
+    print(f"Top picks: {len(picks)}. Report: {REPORT}")
     for j in new:
         log(f"NEW ${j['pay_max']:,.0f} | {j['title']} | {j['company']} | {j['url']}")
 
@@ -1863,10 +1803,6 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
             lines = [f"• {j['title']} — {j['company']} (${j['pay_max']:,.0f})" for j in new[:3]]
             more = f"\n…and {len(new) - 3} more" if len(new) > 3 else ""
             notify(f"{len(new)} new remote SE role(s) ($100k+)", "\n".join(lines) + more + f"\n\nReport: {REPORT}")
-        if samsara_new:
-            lines = [f"• {j['title']}" + (f" ({'; '.join(j['flags'])})" if j["flags"] else "") for j in samsara_new[:3]]
-            more = f"\n…and {len(samsara_new) - 3} more" if len(samsara_new) > 3 else ""
-            notify(f"{len(samsara_new)} new Samsara role(s) open to Denver", "\n".join(lines) + more + f"\n\nReport: {REPORT}")
         if hima_baseline_count:
             notify(f"Himalayas added {hima_baseline_count} current remote SE roles",
                    f"First successful Himalayas scan; these are already-open roles, listed in the report. Report: {REPORT}")
