@@ -7,7 +7,7 @@ Standard library only. Run:  python3 -I scan_jobs.py [--open] [--dry-run] [--no-
 
   --open       open report.html in the browser when the scan finishes
   --dry-run    fetch and filter, print results; don't notify or update seen.json/report
-  --no-notify  normal run without the desktop popup
+  --no-notify  normal run without the follow-up reminder popup (the only desktop notification)
   --validate   re-check every company in companies.json against all three job board systems
 """
 import html
@@ -1749,10 +1749,7 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
     # The first run where Himalayas actually returns jobs is a quiet baseline for its listings, so a
     # source coming online doesn't produce a flood of "new" alerts for roles that were already open.
     hima_baseline = bool(hima) and not state.get("himalayas_baselined")
-    hima_baseline_count = 0
     if hima_baseline and not first_run:
-        hima_new = [j for j in new if j["source"] == "Himalayas"]
-        hima_baseline_count = len(hima_new)
         new = [j for j in new if j["source"] != "Himalayas"]
 
     summary = (f"{len(jobs)} postings, {stats['boards_ok']}/{len(boards)} boards OK, {len(hima)} from Himalayas; "
@@ -1795,25 +1792,15 @@ def finish(jobs, hima, stats, boards, data, dry, quiet):
     for j in new:
         log(f"NEW ${j['pay_max']:,.0f} | {j['title']} | {j['company']} | {j['url']}")
 
+    # Follow-up reminders are the only desktop popup. New roles, errors and the Himalayas baseline
+    # go to the terminal summary, scan.log and the report instead.
     if not quiet:
-        failed_sources = len(stats["errors"]) > max(10, (len(boards) + 3) // 2)
-        if first_run:
-            notify(f"Job scan set up: {len(matches)} current remote SE roles ($100k+)", f"Report: {REPORT}")
-        elif new:
-            lines = [f"• {j['title']} — {j['company']} (${j['pay_max']:,.0f})" for j in new[:3]]
-            more = f"\n…and {len(new) - 3} more" if len(new) > 3 else ""
-            notify(f"{len(new)} new remote SE role(s) ($100k+)", "\n".join(lines) + more + f"\n\nReport: {REPORT}")
-        if hima_baseline_count:
-            notify(f"Himalayas added {hima_baseline_count} current remote SE roles",
-                   f"First successful Himalayas scan; these are already-open roles, listed in the report. Report: {REPORT}")
         due = due_followups(tracker)
         if due:
             lines = [f"• {(r.get('snapshot') or {}).get('title', k)} — {(r.get('snapshot') or {}).get('company', '')}"
                      for k, r in due[:3]]
             notify(f"{len(due)} application follow-up(s) due",
                    "\n".join(lines) + "\n\nOpen the report's Follow-ups section for contact search links.")
-        if failed_sources:
-            notify("Job scan had errors", f"{len(stats['errors'])} sources failed. See {LOG}")
     return 0
 
 

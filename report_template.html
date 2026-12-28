@@ -40,8 +40,10 @@ label { font-size:13px; white-space:nowrap; }
 #flash { font-size:12px; margin-left:auto; }
 #flash.ok { color:var(--good); } #flash.bad { color:var(--bad); } #flash.warn { color:var(--warn); }
 .panel { background:var(--panel); border-bottom:1px solid var(--line); padding:12px 24px; }
-.sliders { display:grid; grid-template-columns:repeat(auto-fill, minmax(290px, 1fr)); gap:6px 24px; margin:8px 0; }
-.sliders label { display:grid; grid-template-columns:170px 1fr 42px; gap:8px; align-items:center; white-space:normal; }
+.sliders { display:grid; grid-template-columns:repeat(auto-fill, minmax(340px, 1fr)); gap:6px 32px; margin:8px 0; }
+/* minmax(0, 1fr): a plain 1fr track won't shrink below the slider's built-in ~130px width, so it spilled into the next column. */
+.sliders label { display:grid; grid-template-columns:170px minmax(0, 1fr) 42px; gap:8px; align-items:center; white-space:normal; }
+.sliders input[type=range] { width:100%; min-width:0; margin:0; padding:0; border:0; background:none; }
 .sliders output { font-variant-numeric:tabular-nums; text-align:right; }
 table { border-collapse:collapse; width:100%; margin-bottom:14px; font-size:13px; }
 th, td { border-bottom:1px solid var(--line); padding:5px 6px; text-align:left; vertical-align:top; }
