@@ -1,6 +1,6 @@
 # job_scan
 
-A daily scanner that finds remote Sales Engineer, Solutions Engineer and Technical Account Manager roles matching a personal set of criteria, and sends a desktop notification when new ones appear.
+A daily scanner that finds remote Sales Engineer, Solutions Engineer and Technical Account Manager roles matching a personal set of criteria, and tracks applications with follow-up reminders.
 
 Built with [Claude Code](https://claude.com/claude-code). Python standard library only.
 
@@ -17,7 +17,7 @@ Built with [Claude Code](https://claude.com/claude-code). Python standard librar
    - **Quota:** drops roles with an individual sales quota; flags team quotas and commission tied to individual targets.
    - **Drug tests and clearances:** drops roles that require a drug test or a government security clearance (including Public Trust); roles that only prefer or mention one are kept but flagged and ranked lower.
    - **Himalayas-specific:** stricter title rules, a higher pay floor, and an experience-keyword match.
-3. Removes duplicates across sources, writes `report.html`, and pops up a notification for new matches.
+3. Removes duplicates across sources and writes `report.html`, marking roles that are new since the last scan. The only desktop notification is the follow-up reminder (see below); new roles and source errors show in the terminal summary, the report and `scan.log`.
 
 ## Setup
 
